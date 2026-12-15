@@ -3,6 +3,7 @@ use std::{collections::HashMap, sync::Arc, time::Duration, vec::Vec};
 use crate::{
     error::{to_rclrs_result, RclReturnCode, RclrsError, ToResult},
     log_error,
+    process_exit::{self, ExitWakeup},
     rcl_bindings::*,
     Context, ContextHandle,
 };
@@ -33,12 +34,17 @@ unsafe impl Sync for WaitSet {}
 impl WaitSet {
     /// Creates a new empty wait set.
     pub fn new(context: &Context) -> Result<Self, RclrsError> {
-        let count = WaitableCount::new();
+        let _gate = process_exit::enter()?;
+        let exit_wakeup = ExitWakeup::new(&context.handle)?;
+        let mut count = WaitableCount::new();
+        // Reserve one guard condition slot for the internal exit-wakeup guard condition.
+        count.guard_conditions = 1;
         let rcl_wait_set =
             unsafe { count.initialize(&mut context.handle.rcl_context.lock().unwrap())? };
 
         let handle = WaitSetHandle {
             rcl_wait_set,
+            exit_wakeup,
             context_handle: Arc::clone(&context.handle),
         };
 
@@ -59,6 +65,7 @@ impl WaitSet {
             let kind = entity.primitive.kind();
             self.primitives.entry(kind).or_default().push(entity);
         }
+        let _gate = process_exit::enter()?;
         self.resize_rcl_containers()?;
         self.register_rcl_primitives()?;
         Ok(())
@@ -70,7 +77,9 @@ impl WaitSet {
     /// [`WaitSet::new`].
     pub fn clear(&mut self) {
         self.primitives.clear();
-        self.rcl_clear();
+        if let Some(_gate) = process_exit::enter_or_park() {
+            self.rcl_clear();
+        }
     }
 
     /// Blocks until the wait set is ready, or until the timeout has been exceeded.
@@ -115,6 +124,12 @@ impl WaitSet {
             }
         };
 
+        // Do not block on the internal exit-wakeup guard condition when the
+        // wait set contains no user primitives (matches `WaitSetEmpty` -> `Ok(())`).
+        if self.primitives.values().all(Vec::is_empty) {
+            return Ok(());
+        }
+
         // SAFETY: The comments in rcl mention "This function cannot operate on the same wait set
         // in multiple threads, and the wait sets may not share content."
         // * The we have exclusive access to rcl_wait_set because this is a
@@ -123,16 +138,27 @@ impl WaitSet {
         //   the waitable of each primitive to one (and only one) WaitSet when
         //   the primitive gets constructed. The waitables are never allowed to
         //   move between wait sets.
-        let r = match unsafe { rcl_wait(&mut self.handle.rcl_wait_set, timeout_ns) }.ok() {
-            Ok(_) => Ok(()),
-            Err(error) => match error {
-                RclrsError::RclError { code, msg } => match code {
-                    RclReturnCode::WaitSetEmpty => Ok(()),
-                    _ => Err(RclrsError::RclError { code, msg }),
+        let r = {
+            let _gate = process_exit::enter()?;
+            match unsafe { rcl_wait(&mut self.handle.rcl_wait_set, timeout_ns) }.ok() {
+                Ok(_) => Ok(()),
+                Err(error) => match error {
+                    RclrsError::RclError { code, msg } => match code {
+                        RclReturnCode::WaitSetEmpty => Ok(()),
+                        _ => Err(RclrsError::RclError { code, msg }),
+                    },
+                    _ => Err(error),
                 },
-                _ => Err(error),
-            },
+            }
         };
+
+        // If `rcl_wait` was woken because process exit started, we have already
+        // released our `MiddlewareGuard` above; park (on background threads) or
+        // return without running user callbacks or touching the wait set again.
+        if process_exit::is_exiting() {
+            process_exit::park_if_not_exiting_thread();
+            return Err(process_exit::exiting_error());
+        }
 
         // Remove any waitables that are no longer being used
         for waitable in self.primitives.values_mut() {
@@ -159,12 +185,15 @@ impl WaitSet {
         // Note that self.clear() will not change the allocated size of each rcl
         // entity container, so we do not need to resize before re-registering
         // the rcl entities.
-        self.rcl_clear();
-        if let Err(err) = self.register_rcl_primitives() {
-            log_error!(
-                "rclrs.WaitSet.wait",
-                "Error while registering rcl primitives: {err}",
-            );
+        {
+            let _gate = process_exit::enter()?;
+            self.rcl_clear();
+            if let Err(err) = self.register_rcl_primitives() {
+                log_error!(
+                    "rclrs.WaitSet.wait",
+                    "Error while registering rcl primitives: {err}",
+                );
+            }
         }
 
         r
@@ -172,6 +201,9 @@ impl WaitSet {
 
     /// Get a count of the different kinds of entities in the wait set.
     pub fn count(&self) -> WaitableCount {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return WaitableCount::new();
+        };
         let mut c = WaitableCount::new();
         for (kind, collection) in &self.primitives {
             c.add_group(kind, collection);
@@ -180,7 +212,9 @@ impl WaitSet {
     }
 
     fn resize_rcl_containers(&mut self) -> Result<(), RclrsError> {
-        let count = self.count();
+        let mut count = self.count();
+        // Reserve one guard condition slot for the internal exit-wakeup guard condition.
+        count.guard_conditions += 1;
         unsafe {
             count.resize(&mut self.handle.rcl_wait_set)?;
         }
@@ -208,6 +242,12 @@ impl WaitSet {
     ///
     /// [1]: crate::RclReturnCode
     fn register_rcl_primitives(&mut self) -> Result<(), RclrsError> {
+        // Register the internal exit-wakeup guard condition first so that even
+        // if adding a subsequent user primitive fails, `rcl_wait` can still be
+        // woken at process exit.
+        self.handle
+            .exit_wakeup
+            .add_to_wait_set(&mut self.handle.rcl_wait_set)?;
         for entity in self.primitives.values_mut().flat_map(|c| c) {
             entity.add_to_wait_set(&mut self.handle.rcl_wait_set)?;
         }
@@ -217,6 +257,9 @@ impl WaitSet {
 
 impl Drop for rcl_wait_set_t {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // SAFETY: No preconditions for this function (besides passing in a valid wait set).
         let rc = unsafe { rcl_wait_set_fini(self) };
         if let Err(e) = to_rclrs_result(rc) {
@@ -236,6 +279,9 @@ unsafe impl Send for rcl_wait_set_t {}
 /// [1]: <https://doc.rust-lang.org/reference/destructors.html>
 struct WaitSetHandle {
     pub(crate) rcl_wait_set: rcl_wait_set_t,
+    // Dropped after `rcl_wait_set` (so pointers inside `rcl_wait_set` remain valid)
+    // and before `context_handle`.
+    exit_wakeup: Arc<ExitWakeup>,
     // Used to ensure the context is alive while the wait set is alive.
     #[allow(dead_code)]
     context_handle: Arc<ContextHandle>,

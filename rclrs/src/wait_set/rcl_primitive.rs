@@ -168,7 +168,7 @@ impl ActionServerReady {
     /// action server handles must not be in used in any other threads. The
     /// [`MutexGuard`] should ensure this for the action server, but it is up to
     /// the caller to ensure that the wait set is not being simultaneously accessed
-    /// in any other thread.
+    /// in any other thread, and that a process-exit `MiddlewareGuard` is held.
     pub(crate) unsafe fn check(
         wait_set: &rcl_wait_set_t,
         action_server: MutexGuard<rcl_action_server_t>,
@@ -231,6 +231,8 @@ pub struct ActionClientReady {
 }
 
 impl ActionClientReady {
+    /// SAFETY: The caller must hold a process-exit `MiddlewareGuard` and ensure
+    /// the wait set is not concurrently accessed in any other thread.
     pub(crate) unsafe fn check(
         wait_set: &rcl_wait_set_t,
         action_client: MutexGuard<rcl_action_client_t>,

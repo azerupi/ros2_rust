@@ -4,8 +4,8 @@ use std::{
 };
 
 use crate::{
-    rcl_bindings::*, ContextHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError,
-    ReadyKind, ToResult, Waitable, WaitableLifecycle,
+    process_exit, rcl_bindings::*, ContextHandle, RclPrimitive, RclPrimitiveHandle,
+    RclPrimitiveKind, RclrsError, ReadyKind, ToResult, Waitable, WaitableLifecycle,
 };
 
 /// A waitable entity used for waking up a wait set manually.
@@ -40,7 +40,20 @@ unsafe impl Send for InnerGuardConditionHandle {}
 impl GuardCondition {
     /// Triggers this guard condition, activating the wait set, and calling the optionally assigned callback.
     pub fn trigger(&self) -> Result<(), RclrsError> {
-        // SAFETY: The rcl_guard_condition_t is valid.
+        let _gate = process_exit::enter()?;
+        self.trigger_locked()
+    }
+
+    /// Non-parking variant of [`Self::trigger`] for `Drop` paths.
+    pub(crate) fn trigger_if_not_exiting(&self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
+        let _ = self.trigger_locked();
+    }
+
+    fn trigger_locked(&self) -> Result<(), RclrsError> {
+        // SAFETY: The rcl_guard_condition_t is valid and the caller holds a `MiddlewareGuard`.
         if let Some(handle) = self.handle.rcl_guard_condition.lock().unwrap().owned_mut() {
             unsafe {
                 rcl_trigger_guard_condition(handle).ok()?;
@@ -60,14 +73,16 @@ impl GuardCondition {
         let rcl_guard_condition = {
             // SAFETY: Getting a zero initialized value is always safe
             let mut guard_condition = unsafe { rcl_get_zero_initialized_guard_condition() };
-            let mut rcl_context = context.rcl_context.lock().unwrap();
-            unsafe {
-                // SAFETY: The context must be valid, and the guard condition must be zero-initialized
-                rcl_guard_condition_init(
-                    &mut guard_condition,
-                    &mut *rcl_context,
-                    rcl_guard_condition_get_default_options(),
-                );
+            if let Some(_gate) = process_exit::enter_or_park() {
+                let mut rcl_context = context.rcl_context.lock().unwrap();
+                unsafe {
+                    // SAFETY: The context must be valid, and the guard condition must be zero-initialized
+                    rcl_guard_condition_init(
+                        &mut guard_condition,
+                        &mut *rcl_context,
+                        rcl_guard_condition_get_default_options(),
+                    );
+                }
             }
 
             Mutex::new(InnerGuardConditionHandle::Owned(guard_condition))
@@ -186,6 +201,9 @@ impl InnerGuardConditionHandle {
 
 impl Drop for GuardConditionHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         if let InnerGuardConditionHandle::Owned(rcl_guard_condition) =
             &mut *self.rcl_guard_condition.lock().unwrap()
         {

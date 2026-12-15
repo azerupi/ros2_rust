@@ -4,8 +4,9 @@ use std::sync::{
 };
 
 use crate::{
-    error::ToResult, log_error, rcl_bindings::*, ActionClientReady, ActionServerReady,
-    GuardCondition, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
+    error::ToResult, log_error, process_exit, rcl_bindings::*, ActionClientReady,
+    ActionServerReady, GuardCondition, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
+    RclrsError, ReadyKind,
 };
 
 /// This struct manages the presence of an rcl primitive inside the wait set.
@@ -98,11 +99,13 @@ impl Waitable {
                 })
             }
             RclPrimitiveKind::ActionServer => {
+                // Acquire the exit gate before locking the action server handle
+                // so a background thread cannot park while holding its mutex.
+                let _gate = process_exit::enter_or_park()?;
                 match self.primitive.handle() {
                     RclPrimitiveHandle::ActionServer(handle) => {
-                        // SAFETY: We have exclusive ownership of the wait set
-                        // and the action server handle right now, which satisfies
-                        // the safety requirements of the function.
+                        // SAFETY: We hold a `MiddlewareGuard` and have exclusive
+                        // ownership of the wait set and the action server handle.
                         unsafe { ActionServerReady::check(wait_set, handle) }
                     }
                     handle => {
@@ -117,11 +120,13 @@ impl Waitable {
                 }
             }
             RclPrimitiveKind::ActionClient => {
+                // Acquire the exit gate before locking the action client handle
+                // so a background thread cannot park while holding its mutex.
+                let _gate = process_exit::enter_or_park()?;
                 match self.primitive.handle() {
                     RclPrimitiveHandle::ActionClient(handle) => {
-                        // SAFETY: We have exclusive ownership of the wait set
-                        // and the action client handle right now, which satisfies
-                        // the safety requirements of the function.
+                        // SAFETY: We hold a `MiddlewareGuard` and have exclusive
+                        // ownership of the wait set and the action client handle.
                         unsafe { ActionClientReady::check(wait_set, handle) }
                     }
                     handle => {
@@ -196,7 +201,7 @@ impl Drop for WaitableLifecycle {
     fn drop(&mut self) {
         self.in_use.store(false, Ordering::Release);
         if let Some(guard_condition) = &self.guard_condition {
-            guard_condition.trigger().ok();
+            guard_condition.trigger_if_not_exiting();
         }
     }
 }
