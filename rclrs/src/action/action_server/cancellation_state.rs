@@ -1,6 +1,7 @@
 use super::ActionServerHandle;
 use crate::{
-    log_error, rcl_bindings::*, CancelResponseCode, GoalUuid, Node, RclrsErrorFilter, ToResult,
+    log_error, process_exit, rcl_bindings::*, CancelResponseCode, GoalUuid, Node, RclrsErrorFilter,
+    ToResult,
 };
 use futures::{
     future::{select, Either},
@@ -269,6 +270,9 @@ impl<A: Action> CancellationRequestInner<A> {
             response.return_code = CancelResponseCode::Accept as i8;
         }
 
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return;
+        };
         let mut response_rmw =
             CancelGoal_Response::into_rmw_message(Cow::Owned(response)).into_owned();
         let r = unsafe {
@@ -296,6 +300,9 @@ impl<A: Action> CancellationRequestInner<A> {
 impl<A: Action> Drop for CancellationRequestInner<A> {
     fn drop(&mut self) {
         if !self.response_sent {
+            let Some(_gate) = process_exit::try_enter() else {
+                return;
+            };
             // As a last resort, send the response if all possible responders
             // have dropped.
             self.respond();

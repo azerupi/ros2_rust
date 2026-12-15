@@ -1,9 +1,9 @@
 use super::empty_goal_status_array;
 use crate::{
-    log_warn, rcl_bindings::*, CancelResponse, CancelResponseCode, DropGuard, GoalStatus,
-    GoalStatusCode, GoalUuid, MultiCancelResponse, Node, NodeHandle, Promise, QoSProfile,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone,
-    ToResult, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    log_warn, process_exit, rcl_bindings::*, CancelResponse, CancelResponseCode, DropGuard,
+    GoalStatus, GoalStatusCode, GoalUuid, MultiCancelResponse, Node, NodeHandle, Promise,
+    QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
+    TakeFailedAsNone, ToResult, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use ros_env::{action_msgs::srv::CancelGoal_Response, builtin_interfaces::msg::Time};
 use rosidl_runtime_rs::{
@@ -15,7 +15,7 @@ use std::{
     borrow::{Borrow, Cow},
     collections::HashMap,
     ffi::CString,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, Once, Weak},
 };
 use tokio::sync::{
     mpsc::{unbounded_channel, UnboundedSender},
@@ -181,6 +181,7 @@ impl<A: Action> ActionClientState<A> {
     /// Returns an [`RclrsError`] if there is an issue communicating with the
     /// underlying `rcl` C layer.
     pub fn server_is_available(&self) -> Result<bool, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut is_available = false;
 
         unsafe {
@@ -337,6 +338,7 @@ impl<A: Action> ActionClientState<A> {
         let action_client_options = (&options).into();
 
         {
+            let _gate = process_exit::enter()?;
             let mut rcl_node = node.handle().rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
 
@@ -358,6 +360,9 @@ impl<A: Action> ActionClientState<A> {
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let handle = Arc::new(ActionClientHandle {
             rcl_action_client: Mutex::new(rcl_action_client),
@@ -919,6 +924,7 @@ impl ActionClientHandle {
     fn take_goal_response<A: Action>(
         &self,
     ) -> Result<(RmwGoalResponse<A>, rmw_request_id_t), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut response_rmw = RmwGoalResponse::<A>::default();
         let mut response_header = rmw_request_id_t {
             writer_guid: [0; RCL_ACTION_UUID_SIZE],
@@ -939,6 +945,7 @@ impl ActionClientHandle {
     }
 
     fn take_feedback<A: Action>(&self) -> Result<RmwFeedbackMessage<A>, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut feedback_rmw = RmwFeedbackMessage::<A>::default();
         unsafe {
             let handle = self.lock();
@@ -950,6 +957,7 @@ impl ActionClientHandle {
     }
 
     fn take_status(&self) -> Result<DropGuard<rcl_action_goal_status_array_t>, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut goal_statuses = empty_goal_status_array();
         unsafe {
             let handle = self.lock();
@@ -963,6 +971,7 @@ impl ActionClientHandle {
     fn take_result_response<A: Action>(
         &self,
     ) -> Result<(RmwResultResponse<A>, rmw_request_id_t), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut result_rmw = RmwResultResponse::<A>::default();
         let mut response_header = rmw_request_id_t {
             writer_guid: [0; RCL_ACTION_UUID_SIZE],
@@ -983,6 +992,7 @@ impl ActionClientHandle {
     }
 
     fn send_goal_request<A: Action>(&self, request: &RmwGoalRequest<A>) -> Result<i64, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut seq: i64 = 0;
         unsafe {
             let handle = self.lock();
@@ -997,6 +1007,7 @@ impl ActionClientHandle {
         &self,
         request: &RmwResultRequest<A>,
     ) -> Result<i64, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut seq: i64 = 0;
         unsafe {
             let handle = self.lock();
@@ -1008,6 +1019,7 @@ impl ActionClientHandle {
     }
 
     fn send_cancel_goal(&self, goal_id: GoalUuid, stamp: Time) -> Result<i64, RclrsError> {
+        let _gate = process_exit::enter()?;
         let cancel_request_rmw = action_msgs__srv__CancelGoal_Request {
             goal_info: action_msgs__msg__GoalInfo {
                 goal_id: unique_identifier_msgs__msg__UUID { uuid: *goal_id },
@@ -1039,15 +1051,18 @@ impl ActionClientHandle {
             sequence_number: 0,
         };
 
-        unsafe {
-            let handle = self.lock();
-            rcl_action_take_cancel_response(
-                &*handle,
-                &mut header,
-                &mut result_rmw as *mut _ as *mut _,
-            )
+        {
+            let _gate = process_exit::enter()?;
+            unsafe {
+                let handle = self.lock();
+                rcl_action_take_cancel_response(
+                    &*handle,
+                    &mut header,
+                    &mut result_rmw as *mut _ as *mut _,
+                )
+            }
+            .ok()?;
         }
-        .ok()?;
 
         let result = Message::from_rmw_message(result_rmw);
         Ok((result, header))
@@ -1056,6 +1071,9 @@ impl ActionClientHandle {
 
 impl Drop for ActionClientHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let rcl_action_client = self.rcl_action_client.get_mut().unwrap();
         let mut rcl_node = self.node_handle.rcl_node.lock().unwrap();
         let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();

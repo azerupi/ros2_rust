@@ -323,6 +323,10 @@ pub unsafe fn impl_log(
     file: &CString,
     line: u32,
 ) {
+    let Some(_gate) = crate::process_exit::enter_or_park() else {
+        return;
+    };
+
     // We use a closure here because there are several different points in this
     // function where we may need to run this same logic.
     let send_log = |severity: LogSeverity, logger_name: &CString, message: &CString| {

@@ -1,6 +1,6 @@
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-use crate::{rcl_bindings::*, RclrsError, ToResult, ENTITY_LIFECYCLE_MUTEX};
+use crate::{process_exit, rcl_bindings::*, RclrsError, ToResult, ENTITY_LIFECYCLE_MUTEX};
 
 struct LoggingConfiguration {
     lifecycle: Mutex<Weak<LoggingLifecycle>>,
@@ -10,6 +10,7 @@ pub(crate) struct LoggingLifecycle;
 
 impl LoggingLifecycle {
     fn new(args: &rcl_arguments_t) -> Result<Self, RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY:
         // * Lock the mutex as we cannot guarantee that rcl_* functions are protecting their global variables
         // * This is only called by Self::configure, which requires that a valid context was passed to it
@@ -43,6 +44,9 @@ impl LoggingLifecycle {
 
 impl Drop for LoggingLifecycle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let _lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
         unsafe {
             rcl_logging_fini();

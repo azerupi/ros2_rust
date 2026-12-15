@@ -2,7 +2,7 @@ use super::{
     ActionServerGoalHandle, ActionServerHandle, CancellationRequest, CancellationState,
     GoalStatusCode, TerminalStatus,
 };
-use crate::{log_error, rcl_bindings::*, RclrsError, ToResult};
+use crate::{log_error, process_exit, rcl_bindings::*, RclrsError, ToResult};
 use rosidl_runtime_rs::{Action, Message};
 use std::{borrow::Cow, ops::Deref, sync::Arc};
 
@@ -163,6 +163,9 @@ impl<A: Action> LiveActionServerGoal<A> {
     /// This should only be called in between a goal being accepted and terminated,
     /// but that is not enforced in this method.
     pub(super) fn publish_feedback(&self, feedback: A::Feedback) {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return;
+        };
         let feedback_rmw =
             <<A as Action>::Feedback as Message>::into_rmw_message(Cow::Owned(feedback));
         let mut feedback_msg =
@@ -193,6 +196,9 @@ impl<A: Action> LiveActionServerGoal<A> {
     /// send feedback in an unacceptable state, even if the state of the goal
     /// may change while it tries to send the feedback.
     pub(super) fn safe_publish_feedback(&self, feedback: A::Feedback) -> Result<(), A::Feedback> {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return Err(feedback);
+        };
         let goal_handle = self.handle.lock();
 
         let mut state = GoalStatusCode::Unknown as rcl_action_goal_state_t;
@@ -227,6 +233,7 @@ impl<A: Action> LiveActionServerGoal<A> {
         self.server.publish_status()?;
 
         // Notify rcl that a goal has terminated and to therefore recalculate the expired goal timer.
+        let _gate = process_exit::enter()?;
         unsafe {
             // SAFETY: The action server is locked and valid. No other preconditions.
             rcl_action_notify_goal_done(&*self.server.lock())
@@ -238,6 +245,7 @@ impl<A: Action> LiveActionServerGoal<A> {
 
     /// Attempt to perform the given goal state transition.
     fn update_state(&self, event: rcl_action_goal_event_t) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut rcl_handle = self.handle.lock();
         // SAFETY: The provided goal handle is properly initialized by construction.
         unsafe { rcl_action_update_goal_state(&mut *rcl_handle, event).ok() }
@@ -254,6 +262,9 @@ impl<A: Action> Deref for LiveActionServerGoal<A> {
 
 impl<A: Action> Drop for LiveActionServerGoal<A> {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         match self.get_status() {
             GoalStatusCode::Accepted => {
                 // Transition into executing and then into aborted to reach a

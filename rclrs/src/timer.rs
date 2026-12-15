@@ -1,7 +1,8 @@
 use crate::{
-    clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*, Node,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind, ToLogParams, ToResult, Waitable,
-    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    clock::Clock, context::ContextHandle, error::RclrsError, log_error, process_exit,
+    rcl_bindings::*, Node, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind,
+    ToLogParams, ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    ENTITY_LIFECYCLE_MUTEX,
 };
 // TODO: fix me when the callback type is properly defined.
 // use std::fmt::Debug;
@@ -87,6 +88,7 @@ pub struct TimerState<Scope: WorkScope> {
 impl<Scope: WorkScope> TimerState<Scope> {
     /// Gets the period of the timer
     pub fn get_timer_period(&self) -> Result<Duration, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut timer_period_ns = 0;
         unsafe {
             // SAFETY: The unwrap is safe here since we never use the rcl_timer
@@ -109,6 +111,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
     /// a cancelled state. [`TimerState::reset`] can be used to revert the timer
     /// out of the cancelled state.
     pub fn cancel(&self) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         let cancel_result = unsafe {
             // SAFETY: The unwrap is safe here since we never use the rcl_timer
             // in a way that could panic while the mutex is locked.
@@ -125,6 +128,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
 
     /// Checks whether the timer is canceled or not
     pub fn is_canceled(&self) -> Result<bool, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut is_canceled = false;
         unsafe {
             // SAFETY: The unwrap is safe here since we never use the rcl_timer
@@ -154,6 +158,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
 
     /// Retrieves the time since the last call to the callback
     pub fn time_since_last_call(&self) -> Result<Duration, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut time_value_ns: i64 = 0;
         unsafe {
             // SAFETY: The unwrap is safe here since we never use the rcl_timer
@@ -172,6 +177,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
 
     /// Retrieves the time until the next call of the callback
     pub fn time_until_next_call(&self) -> Result<Duration, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut time_value_ns: i64 = 0;
         unsafe {
             // SAFETY: The unwrap is safe here since we never use the rcl_timer
@@ -193,6 +199,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
     /// For all timers it will reset the last call time to now. For cancelled
     /// timers it will revert the timer to no longer being cancelled.
     pub fn reset(&self) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: The unwrap is safe here since we never use the rcl_timer
         // in a way that could panic while the mutex is locked.
         let mut rcl_timer = self.handle.rcl_timer.lock().unwrap();
@@ -208,6 +215,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
 
     /// Checks if the timer is ready (not canceled)
     pub fn is_ready(&self) -> Result<bool, RclrsError> {
+        let _gate = process_exit::enter()?;
         let is_ready = unsafe {
             // SAFETY: The timer is valid because its lifecycle is managed by
             // this struct. There are no other preconditions.
@@ -274,51 +282,54 @@ impl<Scope: WorkScope> TimerState<Scope> {
             rcl_get_zero_initialized_timer()
         }));
 
-        unsafe {
-            let mut rcl_clock = clock.get_rcl_clock().lock().unwrap();
-            let mut rcl_context = context.rcl_context.lock().unwrap();
+        {
+            let _gate = process_exit::enter()?;
+            unsafe {
+                let mut rcl_clock = clock.get_rcl_clock().lock().unwrap();
+                let mut rcl_context = context.rcl_context.lock().unwrap();
 
-            // SAFETY: Getting a default value is always safe.
-            let allocator = rcutils_get_default_allocator();
+                // SAFETY: Getting a default value is always safe.
+                let allocator = rcutils_get_default_allocator();
 
-            let _lifecycle = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+                let _lifecycle = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
 
-            // The API for initializing timers changed with the kilted releaase.
-            #[cfg(any(ros_distro = "humble", ros_distro = "jazzy"))]
-            {
-                // SAFETY: We lock the lifecycle mutex since rcl_timer_init is not
-                // thread-safe.
-                rcl_timer_init(
-                    &mut *rcl_timer.lock().unwrap(),
-                    &mut *rcl_clock,
-                    &mut *rcl_context,
-                    period,
-                    rcl_timer_callback,
-                    allocator,
-                )
+                // The API for initializing timers changed with the kilted releaase.
+                #[cfg(any(ros_distro = "humble", ros_distro = "jazzy"))]
+                {
+                    // SAFETY: We lock the lifecycle mutex since rcl_timer_init is not
+                    // thread-safe.
+                    rcl_timer_init(
+                        &mut *rcl_timer.lock().unwrap(),
+                        &mut *rcl_clock,
+                        &mut *rcl_context,
+                        period,
+                        rcl_timer_callback,
+                        allocator,
+                    )
+                }
+
+                // The API for initializing timers changed with the kilted releaase.
+                // This new API allows you to opt out of automatically starting the
+                // timer as soon as it is created. We could consider exposing this
+                // capability to the user, but for now we are just telling it to
+                // immediately start the timer.
+                #[cfg(not(any(ros_distro = "humble", ros_distro = "jazzy")))]
+                {
+                    // SAFETY: We lock the lifecycle mutex since rcl_timer_init is not
+                    // thread-safe.
+                    rcl_timer_init2(
+                        &mut *rcl_timer.lock().unwrap(),
+                        &mut *rcl_clock,
+                        &mut *rcl_context,
+                        period,
+                        rcl_timer_callback,
+                        allocator,
+                        true,
+                    )
+                }
             }
-
-            // The API for initializing timers changed with the kilted releaase.
-            // This new API allows you to opt out of automatically starting the
-            // timer as soon as it is created. We could consider exposing this
-            // capability to the user, but for now we are just telling it to
-            // immediately start the timer.
-            #[cfg(not(any(ros_distro = "humble", ros_distro = "jazzy")))]
-            {
-                // SAFETY: We lock the lifecycle mutex since rcl_timer_init is not
-                // thread-safe.
-                rcl_timer_init2(
-                    &mut *rcl_timer.lock().unwrap(),
-                    &mut *rcl_clock,
-                    &mut *rcl_context,
-                    period,
-                    rcl_timer_callback,
-                    allocator,
-                    true,
-                )
-            }
+            .ok()?;
         }
-        .ok()?;
 
         let timer = Arc::new(TimerState {
             handle: Arc::new(TimerHandle { rcl_timer, clock }),
@@ -396,6 +407,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
     /// in the [`Timer`] struct. This means there are no side-effects to this
     /// except to keep track of when the timer has been called.
     fn rcl_call(&self) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: The unwrap is safe here since we never use the rcl_timer
         // in a way that could panic while the mutex is locked.
         let mut rcl_timer = self.handle.rcl_timer.lock().unwrap();
@@ -538,6 +550,9 @@ pub(crate) struct TimerHandle {
 /// 'Drop' trait implementation to be able to release the resources
 impl Drop for TimerHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let _lifecycle = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
         unsafe {
             // SAFETY: The lifecycle mutex is locked and the clock for the timer

@@ -1,6 +1,7 @@
 use std::{borrow::Borrow, ffi::CString, sync::Arc};
 
 use crate::{
+    process_exit,
     rcl_bindings::{rcutils_logging_set_default_logger_level, rcutils_logging_set_logger_level},
     LogParams, LogSeverity, LoggerName, RclrsError, ToLogParams, ToResult, ENTITY_LIFECYCLE_MUTEX,
 };
@@ -69,6 +70,7 @@ impl Logger {
 
     /// Set the severity level of this logger
     pub fn set_level(&self, severity: LogSeverity) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: The precondition are:
         // - we are passing in a valid CString, which is already taken care of during construction of the Logger
         // - the severity level is a valid value, which is guaranteed by the rigid enum definition
@@ -82,6 +84,9 @@ impl Logger {
     /// Set the severity level of the default logger which acts as the root ancestor
     /// of all other loggers.
     pub fn set_default_level(severity: LogSeverity) {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return;
+        };
         // SAFETY: The preconditions are:
         // - the severity level is a valid value, which is guaranteed by the rigid enum definition
         // - not thread-safe, so we lock the global mutex before calling this

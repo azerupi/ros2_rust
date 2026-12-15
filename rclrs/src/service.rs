@@ -2,15 +2,15 @@ use std::{
     any::Any,
     boxed::Box,
     ffi::{CStr, CString},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Once},
 };
 
 use rosidl_runtime_rs::{Message, Service as ServiceIDL};
 
 use crate::{
-    error::ToResult, rcl_bindings::*, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle,
-    NodeState, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError,
-    ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    error::ToResult, process_exit, rcl_bindings::*, Clock, IntoPrimitiveOptions, MessageCow, Node,
+    NodeHandle, NodeState, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
+    RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
     ENTITY_LIFECYCLE_MUTEX,
 };
 
@@ -121,6 +121,7 @@ where
         service_options.qos = qos.into();
 
         {
+            let _gate = process_exit::enter()?;
             let rcl_node = node.handle().rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
             unsafe {
@@ -141,6 +142,9 @@ where
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let handle = Arc::new(ServiceHandle {
             rcl_service: Mutex::new(rcl_service),
@@ -179,6 +183,7 @@ where
         &self,
         introspection_state: ServiceIntrospectionState,
     ) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         let service = &mut *self.handle.rcl_service.lock().unwrap();
         let node = &mut *self.handle.node_handle.rcl_node.lock().unwrap();
         let clock = &self.handle.clock;
@@ -330,6 +335,9 @@ impl ServiceHandle {
     }
 
     fn service_name(&self) -> String {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return String::new();
+        };
         // SAFETY: The service handle is valid because its lifecycle is managed by an Arc.
         // The unsafe variables get converted to safe types before being returned
         unsafe {
@@ -366,16 +374,19 @@ impl ServiceHandle {
         let mut request_id_out = RequestId::zero_initialized_rmw();
         type RmwMsg<T> = <<T as ServiceIDL>::Request as Message>::RmwMsg;
         let mut request_out = RmwMsg::<T>::default();
-        let handle = &*self.lock();
-        unsafe {
-            // SAFETY: The three pointers are valid and initialized
-            rcl_take_request(
-                handle,
-                &mut request_id_out,
-                &mut request_out as *mut RmwMsg<T> as *mut _,
-            )
+        {
+            let _gate = process_exit::enter()?;
+            let handle = &*self.lock();
+            unsafe {
+                // SAFETY: The three pointers are valid and initialized
+                rcl_take_request(
+                    handle,
+                    &mut request_id_out,
+                    &mut request_out as *mut RmwMsg<T> as *mut _,
+                )
+            }
+            .ok()?;
         }
-        .ok()?;
         Ok((T::Request::from_rmw_message(request_out), request_id_out))
     }
 
@@ -386,16 +397,19 @@ impl ServiceHandle {
         let mut service_info_out = ServiceInfo::zero_initialized_rmw();
         type RmwMsg<T> = <<T as ServiceIDL>::Request as Message>::RmwMsg;
         let mut request_out = RmwMsg::<T>::default();
-        let handle = &*self.lock();
-        unsafe {
-            // SAFETY: The three pointers are valid and initialized
-            rcl_take_request_with_info(
-                handle,
-                &mut service_info_out,
-                &mut request_out as *mut RmwMsg<T> as *mut _,
-            )
+        {
+            let _gate = process_exit::enter()?;
+            let handle = &*self.lock();
+            unsafe {
+                // SAFETY: The three pointers are valid and initialized
+                rcl_take_request_with_info(
+                    handle,
+                    &mut service_info_out,
+                    &mut request_out as *mut RmwMsg<T> as *mut _,
+                )
+            }
+            .ok()?;
         }
-        .ok()?;
         Ok((T::Request::from_rmw_message(request_out), service_info_out))
     }
 
@@ -405,6 +419,7 @@ impl ServiceHandle {
         response: T::Response,
     ) -> Result<(), RclrsError> {
         let rmw_message = <T::Response as Message>::into_rmw_message(response.into_cow());
+        let _gate = process_exit::enter()?;
         let handle = &*self.lock();
         unsafe {
             // SAFETY: The response type is guaranteed to match the service type by the type system.
@@ -420,6 +435,9 @@ impl ServiceHandle {
 
 impl Drop for ServiceHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let rcl_service = self.rcl_service.get_mut().unwrap();
         let mut rcl_node = self.node_handle.rcl_node.lock().unwrap();
         let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();

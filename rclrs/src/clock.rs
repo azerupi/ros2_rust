@@ -1,4 +1,4 @@
-use crate::{error::ToResult, rcl_bindings::*, time::Time, to_rclrs_result};
+use crate::{error::ToResult, process_exit, rcl_bindings::*, time::Time, to_rclrs_result};
 use std::sync::{Arc, Mutex};
 
 /// Enum to describe clock type. Redefined for readability and to eliminate the uninitialized case
@@ -115,6 +115,9 @@ impl Clock {
 
 impl Drop for ClockSource {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         self.set_ros_time_enable(false);
     }
 }
@@ -128,6 +131,11 @@ impl PartialEq for ClockSource {
 impl ClockSource {
     /// Sets the value of the current ROS time.
     pub fn set_ros_time_override(&self, nanoseconds: i64) {
+        // `rcl_set_ros_time_override` dispatches clock jump callbacks, which
+        // for attached timers trigger their `rmw` guard conditions.
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return;
+        };
         let mut clock = self.rcl_clock.lock().unwrap();
         // SAFETY: Safe if clock jump callbacks are not edited, which is guaranteed
         // by the mutex
@@ -142,12 +150,16 @@ impl ClockSource {
 
     fn new(rcl_clock: Arc<Mutex<rcl_clock_t>>) -> Self {
         let source = Self { rcl_clock };
-        source.set_ros_time_enable(true);
+        if let Some(_gate) = process_exit::enter_or_park() {
+            source.set_ros_time_enable(true);
+        }
         source
     }
 
     /// Sets the clock to use ROS Time, if enabled the clock will report the last value set through
     /// `Clock::set_ros_time_override(nanoseconds: i64)`.
+    ///
+    /// Caller must hold a process-exit `MiddlewareGuard`.
     fn set_ros_time_enable(&self, enable: bool) {
         let mut clock = self.rcl_clock.lock().unwrap();
         if enable {
@@ -172,6 +184,9 @@ impl ClockSource {
 
 impl Drop for rcl_clock_t {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // SAFETY: No preconditions for this function
         let rc = unsafe { rcl_clock_fini(&mut *self) };
         if let Err(e) = to_rclrs_result(rc) {

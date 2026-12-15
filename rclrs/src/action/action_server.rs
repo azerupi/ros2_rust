@@ -1,9 +1,9 @@
 use super::empty_goal_status_array;
 use crate::{
-    action::GoalUuid, error::ToResult, rcl_bindings::*, ActionGoalReceiver, CancelResponseCode,
-    Clock, DropGuard, GoalStatusCode, Node, NodeHandle, QoSProfile, RclPrimitive,
-    RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone, Waitable,
-    WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    action::GoalUuid, error::ToResult, process_exit, rcl_bindings::*, ActionGoalReceiver,
+    CancelResponseCode, Clock, DropGuard, GoalStatusCode, Node, NodeHandle, QoSProfile,
+    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone,
+    Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use futures::future::BoxFuture;
 use ros_env::action_msgs::srv::CancelGoal_Response;
@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, Once, Weak},
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -291,6 +291,7 @@ impl<A: Action> ActionServerState<A> {
         // must keep it alive — kept past this block for that reason.
         let clock = node.get_clock();
         {
+            let _gate = process_exit::enter()?;
             let mut rcl_node = node.handle().rcl_node.lock().unwrap();
             let rcl_clock = clock.get_rcl_clock();
             let mut rcl_clock = rcl_clock.lock().unwrap();
@@ -315,6 +316,9 @@ impl<A: Action> ActionServerState<A> {
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let handle = Arc::new(ActionServerHandle {
             rcl_action_server: Mutex::new(rcl_action_server),
@@ -444,6 +448,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
         };
 
         let response_rmw = {
+            let _gate = process_exit::enter()?;
             // SAFETY: No preconditions
             let mut response_rmw = unsafe { rcl_action_get_zero_initialized_cancel_response() };
             unsafe {
@@ -496,13 +501,15 @@ impl<A: Action> ActionServerGoalBoard<A> {
                 // it's more appropriate to send an UnknownGoal or GoalTerminated
                 // result rather than Accept or Reject.
                 let mut send_response_code = None;
-                let goals = self.handle.goals.lock()?;
-                if let Some(goal_handle) = goals.get(single_goal) {
-                    if goal_handle.get_status().is_terminated() {
-                        send_response_code = Some(CancelResponseCode::GoalTerminated);
+                {
+                    let goals = self.handle.goals.lock()?;
+                    if let Some(goal_handle) = goals.get(single_goal) {
+                        if goal_handle.get_status().is_terminated() {
+                            send_response_code = Some(CancelResponseCode::GoalTerminated);
+                        }
+                    } else {
+                        send_response_code = Some(CancelResponseCode::UnknownGoal);
                     }
-                } else {
-                    send_response_code = Some(CancelResponseCode::UnknownGoal);
                 }
 
                 if let Some(response_code) = send_response_code {
@@ -513,6 +520,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
                     response.return_code = response_code as i8;
                     let mut response_rmw =
                         CancelGoal_Response::into_rmw_message(Cow::Owned(response)).into_owned();
+                    let _gate = process_exit::enter()?;
                     return unsafe {
                         rcl_action_send_cancel_response(
                             &*self.handle.lock(),
@@ -563,7 +571,8 @@ impl<A: Action> ActionServerGoalBoard<A> {
         };
 
         let uuid = GoalUuid(*<A as Action>::get_result_request_uuid(&request));
-        if let Some(goal) = self.handle.goals.lock()?.get(&uuid) {
+        let goal = self.handle.goals.lock()?.get(&uuid).cloned();
+        if let Some(goal) = goal {
             goal.add_result_request(&self.handle, request_id)?;
         } else {
             // The goal either never existed or expired, so we give back an
@@ -572,6 +581,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
             let mut response_rmw =
                 A::create_result_response(GoalStatusCode::Unknown as i8, result_rmw);
 
+            let _gate = process_exit::enter()?;
             let server = self.handle.lock();
             unsafe {
                 // SAFETY: The action server handle is kept valid by the mutex.
@@ -598,18 +608,21 @@ impl<A: Action> ActionServerGoalBoard<A> {
         let mut num_expired = 1;
 
         loop {
-            unsafe {
-                // SAFETY: The action server is locked through the handle. The `expired_goal`
-                // argument points to an array of one rcl_action_goal_info_t and num_expired points
-                // to a `size_t`.
-                rcl_action_expire_goals(
-                    &*self.handle.lock(),
-                    &mut expired_goal,
-                    1,
-                    &mut num_expired,
-                )
+            {
+                let _gate = process_exit::enter()?;
+                unsafe {
+                    // SAFETY: The action server is locked through the handle. The `expired_goal`
+                    // argument points to an array of one rcl_action_goal_info_t and num_expired points
+                    // to a `size_t`.
+                    rcl_action_expire_goals(
+                        &*self.handle.lock(),
+                        &mut expired_goal,
+                        1,
+                        &mut num_expired,
+                    )
+                }
+                .ok()?;
             }
-            .ok()?;
 
             if num_expired > 0 {
                 // Clean up the expired goal.
@@ -700,6 +713,9 @@ unsafe impl Send for rcl_action_server_t {}
 
 impl<A: Action> Drop for ActionServerHandle<A> {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // Finalize the rcl action server (mirrors `ActionClientHandle`'s Drop).
         // This runs before the struct's fields are dropped, so `_clock` is still
         // alive — `rcl_action_server_fini` touches the expired-goals timer, which
@@ -721,6 +737,7 @@ impl<A: Action> ActionServerHandle<A> {
     }
 
     pub(super) fn publish_status(&self) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut goal_statuses = empty_goal_status_array();
         let rcl_handle = self.lock();
         unsafe {
@@ -742,6 +759,7 @@ impl<A: Action> ActionServerHandle<A> {
     }
 
     fn take_goal_request(&self) -> Result<(RmwGoalRequest<A>, rmw_request_id_t), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut request_id = rmw_request_id_t {
             writer_guid: [0; RCL_ACTION_UUID_SIZE],
             sequence_number: 0,
@@ -766,6 +784,7 @@ impl<A: Action> ActionServerHandle<A> {
     fn take_cancel_request(
         &self,
     ) -> Result<(action_msgs__srv__CancelGoal_Request, rmw_request_id_t), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut request_id = rmw_request_id_t {
             writer_guid: [0; RCL_ACTION_UUID_SIZE],
             sequence_number: 0,
@@ -789,6 +808,7 @@ impl<A: Action> ActionServerHandle<A> {
     }
 
     fn take_result_request(&self) -> Result<(RmwResultRequest<A>, rmw_request_id_t), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut request_id = rmw_request_id_t {
             writer_guid: [0; RCL_ACTION_UUID_SIZE],
             sequence_number: 0,

@@ -1,3 +1,11 @@
+//! Raw `rcl` / `rmw` / `rcutils` FFI bindings.
+//!
+//! Note for contributors: every call into `rcl`/`rmw`/logging functions that
+//! may touch middleware or logging global state must be guarded by
+//! [`crate::process_exit`] (`enter()`, `enter_or_park()`, or `try_enter()` in
+//! `Drop` impls), acquired before entity mutexes and released before invoking
+//! any user callback. See `crate::process_exit` for details.
+
 #![allow(dead_code)]
 #![allow(deref_nullptr)]
 #![allow(non_upper_case_globals)]

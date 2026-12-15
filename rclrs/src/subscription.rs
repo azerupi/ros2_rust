@@ -1,15 +1,16 @@
 use std::{
     any::Any,
     ffi::{CStr, CString},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Once},
 };
 
 use rosidl_runtime_rs::{Message, RmwMessage};
 
 use crate::{
-    error::ToResult, log_error, qos::QoSProfile, rcl_bindings::*, IntoPrimitiveOptions, Node,
-    NodeHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
-    Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    error::ToResult, log_error, process_exit, qos::QoSProfile, rcl_bindings::*,
+    IntoPrimitiveOptions, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
+    RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_subscription_callback;
@@ -105,6 +106,9 @@ where
 
     /// Returns the QoS settings of the subscription.
     pub fn qos(&self) -> QoSProfile {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return QoSProfile::default();
+        };
         let options = unsafe {
             // SAFETY: The handle is protected by a mutex. No other
             // preconditions need to be met.
@@ -148,6 +152,7 @@ where
         rcl_subscription_options.qos = qos.into();
 
         {
+            let _gate = process_exit::enter()?;
             let rcl_node = node_handle.rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
             unsafe {
@@ -167,6 +172,9 @@ where
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let handle = Arc::new(SubscriptionHandle {
             rcl_subscription: Mutex::new(rcl_subscription),
@@ -316,6 +324,9 @@ impl SubscriptionHandle {
     }
 
     pub(crate) fn topic_name(&self) -> String {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return String::new();
+        };
         // SAFETY: The subscription handle is valid because its lifecycle is managed by an Arc.
         // The unsafe variables get converted to safe types before being returned
         unsafe {
@@ -371,6 +382,7 @@ impl SubscriptionHandle {
         &self,
         rmw_message: &mut <T as Message>::RmwMsg,
     ) -> Result<MessageInfo, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut message_info = unsafe { rmw_get_zero_initialized_message_info() };
         let rcl_subscription = &mut *self.lock();
         unsafe {
@@ -401,6 +413,7 @@ impl SubscriptionHandle {
     fn take_loaned<T: Message>(
         self: &Arc<Self>,
     ) -> Result<(ReadOnlyLoanedMessage<T>, MessageInfo), RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut msg_ptr = std::ptr::null_mut();
         let mut message_info = unsafe { rmw_get_zero_initialized_message_info() };
         unsafe {
@@ -427,6 +440,9 @@ impl SubscriptionHandle {
 
 impl Drop for SubscriptionHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let rcl_subscription = self.rcl_subscription.get_mut().unwrap();
         let mut rcl_node = self.node_handle.rcl_node.lock().unwrap();
         let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();

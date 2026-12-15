@@ -1,13 +1,14 @@
 use std::{
     borrow::Borrow,
     ffi::{CStr, CString},
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex, Once},
 };
 
 use futures::channel::mpsc::unbounded;
 
 use crate::{
     node::node_graph_task::{node_graph_task, NodeGraphAction},
+    process_exit,
     rcl_bindings::*,
     ClockType, ExecutorCommands, GuardCondition, Logger, Node, NodeHandle, NodeState,
     ParameterInterface, QoSProfile, RclrsError, TimeSource, ToResult, ENTITY_LIFECYCLE_MUTEX,
@@ -298,6 +299,7 @@ impl<'a> NodeOptions<'a> {
                 err,
                 s: self.namespace.to_owned(),
             })?;
+        let _gate = process_exit::enter()?;
         let rcl_node_options = self.create_rcl_node_options()?;
         let rcl_context = &mut *commands.context().handle.rcl_context.lock().unwrap();
 
@@ -354,6 +356,9 @@ impl<'a> NodeOptions<'a> {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let parameter = {
             let rcl_node = handle.rcl_node.lock().unwrap();
