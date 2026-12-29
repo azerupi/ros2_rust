@@ -345,6 +345,7 @@ impl NodeState {
                 node_namespace.as_ptr(),
                 &mut rcl_names_and_types,
             )
+            .ok()?;
         };
 
         Ok(convert_names_and_types(rcl_names_and_types))
@@ -587,5 +588,21 @@ mod tests {
             },
             "/".to_string()
         )));
+    }
+
+    #[test]
+    fn queries_about_unknown_nodes_fail() {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("asks_about_unknown_node").unwrap();
+
+        for query in [
+            NodeState::get_publisher_names_and_types_by_node,
+            NodeState::get_subscription_names_and_types_by_node,
+            NodeState::get_service_names_and_types_by_node,
+            NodeState::get_client_names_and_types_by_node,
+        ] {
+            assert!(query(&node, "this_node_does_not_exist", "/").is_err());
+            assert!(query(&node, &node.name(), &node.namespace()).is_ok());
+        }
     }
 }
