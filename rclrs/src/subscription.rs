@@ -1,16 +1,22 @@
 use std::{
     any::Any,
     ffi::{CStr, CString},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, MutexGuard,
+    },
 };
 
 use rosidl_runtime_rs::{Message, RmwMessage};
 
 use crate::{
-    error::ToResult, log_error, qos::QoSProfile, rcl_bindings::*, CallbackSlot,
-    IntoPrimitiveOptions, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
-    RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    error::{TakeFailedAsNone, ToResult},
+    log_error,
+    qos::QoSProfile,
+    rcl_bindings::*,
+    CallbackSlot, IntoPrimitiveOptions, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle,
+    RclPrimitiveKind, RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker,
+    WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_subscription_callback;
@@ -83,6 +89,8 @@ where
     /// The callback, shared with the primitive in the executor so that it can be
     /// replaced here.
     callback: Arc<CallbackSlot<AnySubscriptionCallback<T, Scope::Payload>>>,
+    /// See the field of the same name in [`SubscriptionExecutable`].
+    takes_loan: Arc<AtomicBool>,
     /// Holding onto this keeps the waiter for this subscription alive in the
     /// wait set of the executor.
     #[allow(unused)]
@@ -131,6 +139,8 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let SubscriptionOptions { topic, qos } = options.into();
+        let is_node_callback = matches!(callback, AnySubscriptionCallback::Node(_));
+        let takes_loan = Arc::new(AtomicBool::new(callback.takes_loan()));
         let callback = Arc::new(CallbackSlot::new(callback));
 
         // SAFETY: Getting a zero-initialized value is always safe.
@@ -177,6 +187,8 @@ where
                 handle: Arc::clone(&handle),
                 callback: Arc::clone(&callback),
                 commands: Arc::clone(commands),
+                is_node_callback,
+                takes_loan: Arc::clone(&takes_loan),
             }),
             Some(Arc::clone(commands.get_guard_condition())),
         );
@@ -185,6 +197,7 @@ where
         Ok(Arc::new(Self {
             handle,
             callback,
+            takes_loan,
             lifecycle,
         }))
     }
@@ -199,8 +212,7 @@ impl<T: Message> SubscriptionState<T, Node> {
     /// This can only be called when the `Scope` of the [`SubscriptionState`] is [`Node`].
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_callback<Args>(&self, callback: impl IntoNodeSubscriptionCallback<T, Args>) {
-        let callback = callback.into_node_subscription_callback();
-        self.callback.set(callback);
+        self.replace_callback(callback.into_node_subscription_callback());
     }
 
     /// Set the callback of this subscription, replacing the callback that was
@@ -211,7 +223,12 @@ impl<T: Message> SubscriptionState<T, Node> {
     /// This can only be called when the `Scope` of the [`SubscriptionState`] is [`Node`].
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_async_callback<Args>(&self, callback: impl IntoAsyncSubscriptionCallback<T, Args>) {
-        let callback = callback.into_async_subscription_callback();
+        self.replace_callback(callback.into_async_subscription_callback());
+    }
+
+    fn replace_callback(&self, callback: AnySubscriptionCallback<T, ()>) {
+        self.takes_loan
+            .store(callback.takes_loan(), Ordering::Relaxed);
         self.callback.set(callback);
     }
 }
@@ -268,6 +285,31 @@ struct SubscriptionExecutable<T: Message, Payload> {
     handle: Arc<SubscriptionHandle>,
     callback: Arc<CallbackSlot<AnySubscriptionCallback<T, Payload>>>,
     commands: Arc<WorkerCommands>,
+    /// See the field of the same name in `ServiceExecutable`.
+    is_node_callback: bool,
+    /// Whether the current callback of a node wants a loaned message. The callback itself
+    /// cannot be asked while it runs. If this is out of date, the message is converted later.
+    takes_loan: Arc<AtomicBool>,
+}
+
+impl<T: Message, Payload: 'static> SubscriptionExecutable<T, Payload> {
+    /// Take a message and queue the callback for it, see [`Self::is_node_callback`].
+    fn queue_node_callback(&self) -> Result<(), RclrsError> {
+        let takes_loan = self.takes_loan.load(Ordering::Relaxed);
+        let taken = TakenMessage::take(&self.handle, takes_loan);
+        let Some((message, info)) = taken.take_failed_as_none()? else {
+            return Ok(());
+        };
+
+        let slot = Arc::clone(&self.callback);
+        self.commands
+            .run_async(slot.run_in_turn(move |callback| match callback {
+                AnySubscriptionCallback::Node(callback) => callback.run(message, info),
+                AnySubscriptionCallback::Worker(_) => None,
+            }));
+
+        Ok(())
+    }
 }
 
 impl<T, Payload: 'static> RclPrimitive for SubscriptionExecutable<T, Payload>
@@ -280,11 +322,16 @@ where
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        let Some(mut callback) = self.callback.take() else {
-            return Ok(());
-        };
+        if self.is_node_callback {
+            return self.queue_node_callback();
+        }
 
-        callback.execute(&self.handle, payload, &self.commands)
+        match self.callback.take().as_deref_mut() {
+            Some(AnySubscriptionCallback::Worker(callback)) => {
+                callback.execute(&self.handle, payload)
+            }
+            _ => Ok(()),
+        }
     }
 
     fn kind(&self) -> RclPrimitiveKind {
@@ -416,7 +463,7 @@ impl SubscriptionHandle {
         }
         let read_only_loaned_msg = ReadOnlyLoanedMessage {
             msg_ptr: msg_ptr as *const T::RmwMsg,
-            handle: Arc::clone(self),
+            handle: Some(Arc::clone(self)),
         };
         Ok((
             read_only_loaned_msg,
@@ -714,5 +761,74 @@ mod tests {
         let qos = subscription.qos();
         assert_eq!(expected_qos.reliability, qos.reliability);
         assert_eq!(qos.reliability, QoSReliabilityPolicy::BestEffort);
+    }
+
+    /// Synchronous callbacks of a node can change their state, and they can wait for the
+    /// response of a service through a client of the same node.
+    #[test]
+    fn node_callbacks_are_stateful_and_can_wait_for_their_node() {
+        use crate::{Client, Context, CreateBasicExecutor, Promise, SpinOptions};
+        use futures::StreamExt;
+        use ros_env::test_msgs::srv::{Empty, Empty_Request, Empty_Response};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("stateful_subscriptions").unwrap();
+        let worker = node.create_worker(());
+        let _service = worker
+            .create_service::<Empty, _>("wait_for_node", |_: Empty_Request| {
+                Empty_Response::default()
+            })
+            .unwrap();
+        let client = node.create_client::<Empty>("wait_for_node").unwrap();
+
+        // Counts the messages, and waits for a response each time.
+        let (sender, mut calls) = futures::channel::mpsc::unbounded();
+        let count = |client: Client<Empty>| {
+            let sender = sender.clone();
+            let mut count = 0;
+
+            move || {
+                let response: Promise<Empty_Response> =
+                    client.call(Empty_Request::default()).unwrap();
+                let (done, is_done) = mpsc::channel();
+                thread::spawn(move || done.send(futures::executor::block_on(response)));
+                is_done
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the response never arrived")
+                    .unwrap();
+                count += 1;
+                sender.unbounded_send(count).unwrap();
+            }
+        };
+        let mut regular = count(Arc::clone(&client));
+        let _regular = node
+            .create_subscription("count_messages", move |_: msg::Empty| regular())
+            .unwrap();
+        let mut dynamic = count(Arc::clone(&client));
+        let _dynamic = node
+            .create_dynamic_subscription(
+                "test_msgs/msg/Empty".try_into().unwrap(),
+                "count_messages",
+                move |_, _| dynamic(),
+            )
+            .unwrap();
+
+        let publisher = node.create_publisher("count_messages").unwrap();
+        let done = executor.commands().run(async move {
+            client.notify_on_service_ready().await.unwrap();
+            while publisher.get_subscription_count().unwrap() < 2 {
+                thread::sleep(Duration::from_millis(1));
+            }
+
+            for expected in 1..=2 {
+                publisher.publish(msg::Empty::default()).unwrap();
+                for _ in 0..2 {
+                    assert_eq!(calls.next().await, Some(expected));
+                }
+            }
+        });
+        let options = SpinOptions::new().timeout(Duration::from_secs(10));
+        assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
     }
 }
