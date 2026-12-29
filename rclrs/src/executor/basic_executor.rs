@@ -170,6 +170,12 @@ impl ExecutorRuntime for BasicExecutorRuntime {
         conditions: SpinConditions,
     ) -> BoxFuture<'static, (Box<dyn ExecutorRuntime>, Vec<RclrsError>)> {
         let (sender, receiver) = oneshot::channel();
+        let mut stop_on_drop = StopOnDrop {
+            halt_spinning: Arc::clone(&conditions.halt_spinning),
+            all_guard_conditions: self.all_guard_conditions.clone(),
+            is_finished: false,
+        };
+
         // Create a thread to run the executor. We should not run the executor
         // as an async task because it blocks its current thread while running.
         // If its future were passed into a different single-threaded async
@@ -186,11 +192,14 @@ impl ExecutorRuntime for BasicExecutorRuntime {
         });
 
         Box::pin(async move {
-            receiver.await.expect(
+            let result = receiver.await.expect(
                 "The basic executor async spin thread was dropped without finishing. \
                 This is a critical bug in rclrs. \
                 Please report this bug to the maintainers of rclrs by providing a minimum reproduction of the problem."
-            )
+            );
+            stop_on_drop.disarm();
+
+            result
         })
     }
 
@@ -200,6 +209,32 @@ impl ExecutorRuntime for BasicExecutorRuntime {
             new_worker_sender: self.new_worker_sender.clone(),
             all_guard_conditions: self.all_guard_conditions.clone(),
         })
+    }
+}
+
+/// Ends an async spin if its future is dropped early, since nobody else can. This does not wait
+/// for callbacks that are still running.
+struct StopOnDrop {
+    halt_spinning: Arc<AtomicBool>,
+    all_guard_conditions: AllGuardConditions,
+    is_finished: bool,
+}
+
+impl StopOnDrop {
+    fn disarm(&mut self) {
+        self.is_finished = true;
+    }
+}
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        if self.is_finished {
+            return;
+        }
+
+        // The order matters, see `process_spin_conditions`.
+        self.halt_spinning.store(true, Ordering::Release);
+        self.all_guard_conditions.trigger();
     }
 }
 

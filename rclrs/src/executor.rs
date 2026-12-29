@@ -66,6 +66,10 @@ impl Executor {
     /// The async task will run until the [`SpinConditions`] stop the Executor
     /// from spinning. The output of the async task will be the restored Executor,
     /// which you can use to resume spinning after the task is finished.
+    ///
+    /// Dropping the future early, for example in a `select!`, stops the spin and drops the
+    /// Executor too. Callbacks that are already running still finish. To keep the Executor,
+    /// call [`ExecutorCommands::halt_spinning`] and await the future instead.
     pub async fn spin_async(self, options: SpinOptions) -> (Self, Vec<RclrsError>) {
         let conditions = self.make_spin_conditions(options);
         let Self {
@@ -555,5 +559,45 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(4));
 
         halt_thread.join().unwrap();
+    }
+
+    /// Dropping the future of `spin_async`, for example in a `select!`, ends the spin.
+    #[test]
+    fn dropping_spin_async_stops_the_executor() {
+        use futures::FutureExt;
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::Instant,
+        };
+
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("dropped_spin_async").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let _timer = node
+            .create_timer_repeating(Duration::from_millis(1), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut spin = Box::pin(executor.spin_async(SpinOptions::new()));
+        assert!(spin.as_mut().now_or_never().is_none());
+        while count.load(Ordering::Relaxed) == 0 {
+            assert!(Instant::now() < deadline, "the executor never started");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(spin);
+
+        // The last callbacks may still run when the drop returns.
+        loop {
+            let before = count.load(Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(50));
+            if count.load(Ordering::Relaxed) == before {
+                break;
+            }
+
+            assert!(Instant::now() < deadline, "the executor never stopped");
+        }
     }
 }
