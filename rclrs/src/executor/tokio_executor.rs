@@ -27,16 +27,18 @@ mod tests;
 mod timer_scheduler;
 
 use std::{
+    future::Future,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{mpsc, Arc},
+    thread,
     time::Duration,
 };
 
-use futures::future::BoxFuture;
+use futures::{channel::oneshot, future::BoxFuture};
 use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 use pump::PumpShared;
-use spin::ExecutorShared;
+use spin::{ExecutorShared, Outcome, Panic};
 pub(crate) use timer_scheduler::{Alarm, AlarmHandle};
 
 use super::Executor;
@@ -50,6 +52,14 @@ pub trait CreateTokioExecutor {
     /// Create an event-driven executor that runs callbacks in parallel, on a Tokio runtime
     /// with one thread for each CPU core.
     fn create_tokio_executor(&self) -> Executor;
+
+    /// Like [`create_tokio_executor`][Self::create_tokio_executor], but with a runtime that
+    /// the caller has configured, for example to limit the number of threads. Timers have to
+    /// be enabled for it, with `enable_time` or `enable_all`.
+    ///
+    /// With a current-thread runtime, all callbacks run on the thread that calls
+    /// [`Executor::spin`].
+    fn create_tokio_executor_with_runtime(&self, runtime: Runtime) -> Executor;
 
     /// Like [`create_tokio_executor`][Self::create_tokio_executor], but on a runtime that
     /// already exists, so that callbacks share its threads with the rest of a program that
@@ -69,6 +79,10 @@ impl CreateTokioExecutor for Context {
         self.create_executor(TokioExecutorRuntime::new())
     }
 
+    fn create_tokio_executor_with_runtime(&self, runtime: Runtime) -> Executor {
+        self.create_executor(TokioExecutorRuntime::with_runtime(runtime))
+    }
+
     fn create_tokio_executor_with_handle(&self, handle: Handle) -> Executor {
         self.create_executor(TokioExecutorRuntime::with_handle(handle))
     }
@@ -76,7 +90,8 @@ impl CreateTokioExecutor for Context {
 
 /// The runtime of the Tokio executor. Create one with [`CreateTokioExecutor`].
 pub struct TokioExecutorRuntime {
-    /// `None` if the runtime belongs to somebody else.
+    /// `None` if the runtime belongs to somebody else, or while `spin_async` lends it to a
+    /// thread.
     runtime: Option<Runtime>,
     shared: Arc<ExecutorShared>,
 }
@@ -155,15 +170,35 @@ impl ExecutorRuntime for TokioExecutorRuntime {
 
         let spin = Arc::clone(&self.shared).spin(conditions);
 
-        self.shared.handle().block_on(spin).into_errors()
+        let outcome = match &self.runtime {
+            // Unlike the handle, this also runs a current-thread runtime.
+            Some(runtime) => runtime.block_on(spin),
+            None => self.shared.handle().block_on(spin),
+        };
+
+        outcome.into_errors()
     }
 
     fn spin_async(
-        self: Box<Self>,
+        mut self: Box<Self>,
         conditions: SpinConditions,
     ) -> BoxFuture<'static, (Box<dyn ExecutorRuntime>, Vec<RclrsError>)> {
         Box::pin(async move {
             let spin = Arc::clone(&self.shared).spin(conditions);
+            let is_current_thread = |runtime: &mut Runtime| {
+                runtime.handle().runtime_flavor() == RuntimeFlavor::CurrentThread
+            };
+
+            if let Some(runtime) = self.runtime.take_if(is_current_thread) {
+                let (runtime, result) = spin_on_new_thread(runtime, spin).await;
+                self.runtime = Some(runtime);
+                let errors = result
+                    .unwrap_or_else(|panic| resume_unwind(panic))
+                    .into_errors();
+
+                return (self as Box<dyn ExecutorRuntime>, errors);
+            }
+
             // This future may run on another runtime, or on none.
             let errors = match self.shared.handle().spawn(spin).await {
                 Ok(outcome) => outcome.into_errors(),
@@ -177,6 +212,22 @@ impl ExecutorRuntime for TokioExecutorRuntime {
             (self as Box<dyn ExecutorRuntime>, errors)
         })
     }
+}
+
+/// Run a current-thread runtime, which only makes progress while a thread is blocked on it.
+/// If nobody waits for the result anymore, the runtime is dropped on the new thread, because
+/// that is not allowed in async code.
+async fn spin_on_new_thread(
+    runtime: Runtime,
+    spin: impl Future<Output = Outcome> + Send + 'static,
+) -> (Runtime, Result<Outcome, Panic>) {
+    let (sender, receiver) = oneshot::channel();
+    thread::spawn(move || {
+        let result = catch_unwind(AssertUnwindSafe(|| runtime.block_on(spin)));
+        let _ = sender.send((runtime, result));
+    });
+
+    receiver.await.expect("the thread always sends a result")
 }
 
 impl Drop for TokioExecutorRuntime {

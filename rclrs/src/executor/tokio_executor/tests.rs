@@ -17,7 +17,7 @@ use ros_env::test_msgs::{
     msg::{BasicTypes, Empty},
     srv::{self, Empty_Request, Empty_Response},
 };
-use tokio::runtime::Handle;
+use tokio::runtime::{Handle, Runtime};
 
 use super::{pump::close_and_drain, TokioExecutorRuntime};
 use crate::{test_helpers::isolated_context, *};
@@ -32,7 +32,14 @@ fn executor_with_threads(threads: usize) -> Executor {
         .build()
         .unwrap();
 
-    isolated_context().create_executor(TokioExecutorRuntime::with_runtime(runtime))
+    isolated_context().create_tokio_executor_with_runtime(runtime)
+}
+
+fn current_thread_runtime() -> Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
 }
 
 fn node(executor: &Executor, name: &str) -> Node {
@@ -260,37 +267,44 @@ fn closed_mailboxes_are_empty() {
 /// The future of `spin_async` does not have to run on Tokio.
 #[test]
 fn spin_async_works_outside_of_tokio() {
-    let executor = isolated_context().create_tokio_executor();
-    let worker = node(&executor, "spin_async").create_worker(());
-
-    let options = SpinOptions::new().timeout(LIMIT);
-    let spin = executor.spin_async(options.until_promise_resolved(worker.run(|_| ())));
-    let (_, errors) = futures::executor::block_on(spin);
-    assert_eq!(errors, []);
+    for mut executor in [
+        isolated_context().create_tokio_executor(),
+        isolated_context().create_tokio_executor_with_runtime(current_thread_runtime()),
+    ] {
+        let worker = node(&executor, "spin_async").create_worker(());
+        for _ in 0..2 {
+            let options = SpinOptions::new().timeout(LIMIT);
+            let spin = executor.spin_async(options.until_promise_resolved(worker.run(|_| ())));
+            let errors;
+            (executor, errors) = futures::executor::block_on(spin);
+            assert_eq!(errors, []);
+        }
+    }
 }
 
 /// Dropping the future of `spin_async` drops the executor. Nothing of it stays behind on a
 /// runtime that it shares, although there still are entities.
 #[test]
 fn dropping_spin_async_stops_the_executor() {
-    let current_thread = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let multi_thread = tokio::runtime::Runtime::new().unwrap();
+    type Create = fn(Context) -> Executor;
 
-    for (runtime, is_shared) in [
-        (&current_thread, true),
-        (&multi_thread, true),
-        (&multi_thread, false),
-    ] {
+    let create_shared =
+        |context: Context| context.create_tokio_executor_with_handle(Handle::current());
+    let create_own = |context: Context| context.create_tokio_executor();
+    let create_on_current_thread =
+        |context: Context| context.create_tokio_executor_with_runtime(current_thread_runtime());
+    let current_thread = current_thread_runtime();
+    let multi_thread = Runtime::new().unwrap();
+
+    let cases: [(_, Create); 4] = [
+        (&current_thread, create_shared),
+        (&multi_thread, create_shared),
+        (&multi_thread, create_own),
+        (&multi_thread, create_on_current_thread),
+    ];
+    for (runtime, create) in cases {
         runtime.block_on(async {
-            let context = isolated_context();
-            let executor = if is_shared {
-                context.create_tokio_executor_with_handle(Handle::current())
-            } else {
-                context.create_tokio_executor()
-            };
+            let executor = create(isolated_context());
             let node = node(&executor, "spin_async_dropped");
             let worker = node.create_worker(());
             let count = Arc::new(AtomicUsize::new(0));
@@ -318,7 +332,7 @@ fn dropping_spin_async_stops_the_executor() {
 /// The blocking spin works wherever Tokio allows it, and returns an error elsewhere.
 #[test]
 fn blocking_spin_in_a_runtime() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = Runtime::new().unwrap();
     let handle = runtime.handle();
     let spin = |mut executor: Executor| {
         let done = executor.commands().run(async {});
@@ -335,6 +349,9 @@ fn blocking_spin_in_a_runtime() {
     let _guard = runtime.enter();
     assert_eq!(spin(shared()), []);
     assert_eq!(spin(executor_with_threads(1)), []);
+    let on_current_thread =
+        isolated_context().create_tokio_executor_with_runtime(current_thread_runtime());
+    assert_eq!(spin(on_current_thread), []);
     runtime.block_on(async {
         let executor = shared();
         let errors = tokio::task::spawn_blocking(move || spin(executor)).await;
@@ -347,9 +364,7 @@ fn blocking_spin_in_a_runtime() {
 /// The blocking spin warns about a runtime that nobody runs, because it would wait forever.
 #[test]
 fn runtime_that_nobody_runs_is_noticed() {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let runtime = current_thread_runtime();
     let executor = TokioExecutorRuntime::with_handle(runtime.handle().clone());
 
     assert!(!executor.is_driven(Duration::from_millis(20)));
@@ -562,7 +577,9 @@ fn timers_can_have_no_period() {
 /// worker after that, and the executor only continues once the worker is gone.
 #[test]
 fn panics_poison_their_worker() {
-    let mut executor = isolated_context().create_tokio_executor();
+    // This runtime cannot do anything between two spins.
+    let mut executor =
+        isolated_context().create_tokio_executor_with_runtime(current_thread_runtime());
     let node = node(&executor, "panics");
 
     for message in ["first", "second"] {
@@ -657,9 +674,9 @@ fn subscription_can_be_dropped_by_its_own_callback() {
 /// have received something.
 #[test]
 fn dropped_entities_are_cleaned_up_without_spinning() {
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let runtime = Runtime::new().unwrap();
     let metrics = runtime.handle().metrics();
-    let executor = isolated_context().create_executor(TokioExecutorRuntime::with_runtime(runtime));
+    let executor = isolated_context().create_tokio_executor_with_runtime(runtime);
     let node = node(&executor, "drop_idle");
     let publisher = node.create_publisher("drop_idle").unwrap();
     let tasks_before = metrics.num_alive_tasks();
