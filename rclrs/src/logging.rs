@@ -17,6 +17,10 @@ pub(crate) use logging_configuration::*;
 mod log_params;
 pub use log_params::*;
 
+mod log_throttle;
+#[doc(hidden)]
+pub use log_throttle::*;
+
 mod logger;
 pub use logger::*;
 
@@ -85,8 +89,7 @@ macro_rules! log {
         // https://github.com/intellij-rust/intellij-rust/issues/9853
         // Note: that issue appears to be specific to jetbrains intellisense however,
         // observed same/similar behaviour with rust-analyzer/rustc
-        use std::sync::{Once, OnceLock, Mutex};
-        use std::time::{SystemTime, Instant};
+        use std::sync::Once;
 
         // We wrap the functional body of the macro inside of a closure which
         // we immediately trigger. This allows us to use `return` to exit the
@@ -133,65 +136,10 @@ macro_rules! log {
             // of that interval.
             let throttle = params.get_throttle();
             if throttle > std::time::Duration::ZERO {
-                match params.get_throttle_clock() {
-                    $crate::ThrottleClock::SteadyTime => {
-                        static LAST_LOG_STEADY_TIME: OnceLock<Mutex<Instant>> = OnceLock::new();
-                        let last_log_time = LAST_LOG_STEADY_TIME.get_or_init(|| {
-                            Mutex::new(Instant::now())
-                        });
-
-                        if !first_time {
-                            let now = Instant::now();
-                            let mut previous = last_log_time.lock().unwrap();
-                            if now >= *previous + throttle {
-                                *previous = now;
-                            } else {
-                                // We are still inside the throttle interval, so just exit here.
-                                return;
-                            }
-                        }
-                    }
-                    $crate::ThrottleClock::SystemTime => {
-                        static LAST_LOG_SYSTEM_TIME: OnceLock<Mutex<SystemTime>> = OnceLock::new();
-                        let last_log_time = LAST_LOG_SYSTEM_TIME.get_or_init(|| {
-                            Mutex::new(SystemTime::now())
-                        });
-
-                        if !first_time {
-                            let now = SystemTime::now();
-                            let mut previous = last_log_time.lock().unwrap();
-                            if now >= *previous + throttle {
-                                *previous = now;
-                            } else {
-                                // We are still inside the throttle interval, so just exit here.
-                                return;
-                            }
-                        }
-                    }
-                    $crate::ThrottleClock::Clock(clock) => {
-                        static LAST_LOG_CLOCK_TIME: OnceLock<Mutex<$crate::Time>> = OnceLock::new();
-                        let last_log_time = LAST_LOG_CLOCK_TIME.get_or_init(|| {
-                            Mutex::new(clock.now())
-                        });
-
-                        if !first_time {
-                            let now = clock.now();
-                            let mut previous = last_log_time.lock().unwrap();
-
-                            let new_interval = !now.compare_with(
-                                &(previous.clone() + throttle),
-                                |now, interval| now < interval,
-                            )
-                            .is_some_and(|eval| eval);
-
-                            if new_interval {
-                                *previous = now;
-                            } else {
-                                // We are still inside the throttle interval, so just exit here.
-                                return;
-                            }
-                        }
-                    }
+                static THROTTLE: $crate::LogThrottle = $crate::LogThrottle::new();
+                if !THROTTLE.is_due(throttle, params.get_throttle_clock()) {
+                    // We are still inside the throttle interval, so just exit here.
+                    return;
                 }
             }
 
@@ -656,6 +604,45 @@ mod tests {
         // to 14ns, triggering the log macro once per nanosecond. That means we
         // should see two messages in the log.
         assert_eq!(count_message("custom clock throttled message"), 2);
+
+        // Each clock has its own interval, whatever other clocks the same call site uses.
+        let (first, first_source) = Clock::with_source();
+        let (second, second_source) = Clock::with_source();
+        for i in 0..15 {
+            first_source.set_ros_time_override(i);
+            second_source.set_ros_time_override(1000 + i);
+            for (name, clock, interval) in [
+                (
+                    "first",
+                    ThrottleClock::Clock(&first),
+                    Duration::from_nanos(10),
+                ),
+                (
+                    "second",
+                    ThrottleClock::Clock(&second),
+                    Duration::from_nanos(10),
+                ),
+                (
+                    "steady",
+                    ThrottleClock::SteadyTime,
+                    Duration::from_secs(3600),
+                ),
+                (
+                    "system",
+                    ThrottleClock::SystemTime,
+                    Duration::from_secs(3600),
+                ),
+            ] {
+                log!(
+                    "logger".throttle(interval).throttle_clock(clock),
+                    "throttled by the {name} clock",
+                );
+            }
+        }
+        assert_eq!(count_message("throttled by the first clock"), 2);
+        assert_eq!(count_message("throttled by the second clock"), 2);
+        assert_eq!(count_message("throttled by the steady clock"), 1);
+        assert_eq!(count_message("throttled by the system clock"), 1);
 
         reset_logging_output_handler();
         Ok(())
