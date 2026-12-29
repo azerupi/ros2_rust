@@ -1,5 +1,8 @@
-//! A pump is a Tokio task that owns a payload and runs everything that uses it, one after
-//! the other. So the payload of a [`Worker`][crate::Worker] needs no lock.
+//! A pump is a Tokio task that owns a payload and a set of entities, and runs their
+//! callbacks one at a time. So the payload of a [`Worker`][crate::Worker] needs no lock.
+//!
+//! What there is to do comes in through a mailbox. The docs of [`Source`] and its module
+//! explain how an entity gets in there.
 
 use std::{
     any::Any,
@@ -13,19 +16,34 @@ use std::{
 use tokio::{
     sync::{
         mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        watch,
+        watch, Notify,
     },
     task::unconstrained,
 };
 
-use super::spin::{ExecutorShared, Panic, Phase};
-use crate::{worker::run_activity_listeners, PayloadTask, WeakActivityListener};
+use super::{
+    entity::{Entities, EntityCell, EntityState, RunningEntity},
+    source::{Batch, Source},
+    spin::{ExecutorShared, Panic, Phase},
+};
+use crate::{
+    log_error, worker::run_activity_listeners, Execution, PayloadTask, RclPrimitiveKind, Waitable,
+    WeakActivityListener,
+};
+
+/// How many callbacks one source may run before the others get a turn.
+const MAX_BATCH: usize = 64;
 
 /// The part of a pump that others can access.
 pub(super) struct PumpShared {
     executor: Arc<ExecutorShared>,
     mailbox: UnboundedSender<Message>,
+    entities: Mutex<Entities>,
     listeners: Mutex<Vec<WeakActivityListener>>,
+
+    /// Wakes a pump that waits for its turn while it holds a message, because it does not
+    /// look at its mailbox then.
+    finish: Notify,
 }
 
 impl PumpShared {
@@ -35,7 +53,9 @@ impl PumpShared {
         let shared = Arc::new(Self {
             executor: Arc::clone(executor),
             mailbox,
+            entities: Mutex::default(),
             listeners: Mutex::default(),
+            finish: Notify::new(),
         });
 
         let pump = Pump {
@@ -54,9 +74,109 @@ impl PumpShared {
         &self.executor
     }
 
-    /// Announce that nothing will be sent anymore. The pump finishes once it is done.
+    /// Hand an entity to this pump and connect it to the middleware.
+    pub(super) fn add_entity(self: &Arc<Self>, waitable: Waitable) {
+        let kind = waitable.kind();
+        let retire_hook = waitable.retire_hook();
+        let cell = Arc::new(EntityCell {
+            id: self.entities.lock().unwrap().next_id(),
+            pump: Arc::downgrade(self),
+            state: Mutex::new(EntityState::Running),
+            on_ready: Mutex::default(),
+        });
+
+        let sources: Vec<_> = Source::kinds(kind)
+            .iter()
+            .map(|(ready, kind)| Arc::new(Source::new(*ready, *kind, &cell, self)))
+            .collect();
+
+        let registration = {
+            let sources = sources.clone();
+            waitable.register_on_ready(Box::new(move |ready, count| {
+                if let Some(source) = sources.iter().find(|source| source.ready == ready) {
+                    source.signal(count.max(1));
+                }
+            }))
+        };
+
+        let on_ready = registration.unwrap_or_else(|err| {
+            self.executor.report_error(err);
+            None
+        });
+        let is_connected = on_ready.is_some();
+
+        // The middleware cannot tell when a guard condition is triggered. The ones that wake
+        // up a wait set are not needed here. The one that reports changes of the graph would
+        // be, but everyone who waits for such a change also checks for it periodically.
+        if !is_connected && kind != RclPrimitiveKind::GuardCondition {
+            log_error!(
+                "rclrs.executor.tokio_executor",
+                "The Tokio executor cannot find out when a primitive is ready, so it will \
+                never run it",
+            );
+        }
+
+        *cell.on_ready.lock().unwrap() = on_ready;
+        *cell.state.lock().unwrap() = EntityState::Idle(waitable);
+
+        if !self.entities.lock().unwrap().insert(&cell) {
+            // The pump is gone because the executor is.
+            cell.retire();
+            return;
+        }
+
+        // From here on the entity can disappear at any time.
+        let weak_cell = Arc::downgrade(&cell);
+        retire_hook.set(Box::new(move || {
+            if let Some(cell) = weak_cell.upgrade() {
+                cell.retire();
+            }
+        }));
+
+        if is_connected {
+            // These sources start with one credit that nobody has queued yet. It makes
+            // the pump look for samples that arrived before the callback was set.
+            for source in &sources {
+                source.enqueue();
+            }
+        }
+    }
+
+    /// Announce that no more entities will be added. The pump finishes once it has
+    /// none left.
     pub(super) fn seal(&self) {
+        let is_finished = {
+            let mut entities = self.entities.lock().unwrap();
+            entities.is_sealed = true;
+            entities.is_finished()
+        };
+
+        if is_finished {
+            self.wake_to_finish();
+        }
+    }
+
+    pub(super) fn remove_entity(&self, id: u64) {
+        let (cell, is_finished) = {
+            let mut entities = self.entities.lock().unwrap();
+            (entities.cells.remove(&id), entities.is_finished())
+        };
+        drop(cell);
+
+        if is_finished {
+            self.wake_to_finish();
+        }
+    }
+
+    /// Make the pump check whether it should finish.
+    fn wake_to_finish(&self) {
         let _ = self.mailbox.send(Message::Finish);
+        self.finish.notify_one();
+    }
+
+    /// Queue a source that has credits.
+    pub(super) fn send_source(&self, source: Arc<Source>) {
+        let _ = self.mailbox.send(Message::Ready(source));
     }
 
     pub(super) fn send_task(&self, task: PayloadTask) {
@@ -70,9 +190,11 @@ impl PumpShared {
 
 /// What a pump finds in its mailbox.
 enum Message {
+    /// This source has credits.
+    Ready(Arc<Source>),
     /// Run this with the payload.
     Task(PayloadTask),
-    /// There will be no more messages.
+    /// Check whether the pump should finish.
     Finish,
 }
 
@@ -92,29 +214,46 @@ impl Pump {
         // Tokio makes this give way to other tasks if there is always a message.
         while let Some(message) = self.mailbox.recv().await {
             match message {
-                Message::Task(task) => {
-                    self.enter().await;
-                    self.run_task(task);
-                    self.leave();
+                Message::Ready(source) => {
+                    if self.enter(Some(&source)).await {
+                        self.run_source(&source);
+                    }
                 }
-                Message::Finish => return,
+                Message::Task(task) => {
+                    if self.enter(None).await {
+                        self.run_task(task);
+                    }
+                }
+                Message::Finish => {
+                    if self.shared.entities.lock().unwrap().is_finished() {
+                        return;
+                    }
+                }
             }
+            self.leave();
         }
     }
 
-    /// Wait until this pump may run a callback, and count it as active.
-    async fn enter(&mut self) {
+    /// Wait until this pump may run a callback, and count it as active. This returns
+    /// `false` if the entity of `source` is dropped in the meantime.
+    async fn enter(&mut self, source: Option<&Source>) -> bool {
         loop {
             // This has to come before reading the phase. See the docs of `spin`.
             self.shared.executor.enter();
             self.is_active = true;
             if *self.phase.borrow_and_update() == Phase::Running {
-                return;
+                return true;
             }
 
             self.leave();
-            // This only fails without an executor, and then the runtime drops this task.
-            let _ = self.phase.changed().await;
+            if source.is_some_and(Source::is_retired) {
+                return false;
+            }
+
+            tokio::select! {
+                _ = self.phase.changed() => {}
+                _ = self.shared.finish.notified() => {}
+            }
         }
     }
 
@@ -134,6 +273,84 @@ impl Pump {
         self.shared.executor.mark_work();
     }
 
+    /// Run one batch of a source and settle its credits.
+    fn run_source(&mut self, source: &Arc<Source>) {
+        let Some(cell) = source.cell.upgrade() else {
+            return;
+        };
+
+        let Some(waitable) = cell.take() else {
+            return;
+        };
+
+        let mut batch = Batch::new(source);
+        self.run_batch(waitable, source, &cell, &mut batch);
+
+        if batch.did_work {
+            self.shared.executor.mark_work();
+        }
+
+        source.settle(&batch);
+    }
+
+    /// Take items and run the callback for each until the batch is over.
+    fn run_batch(
+        &mut self,
+        waitable: Waitable,
+        source: &Source,
+        cell: &EntityCell,
+        batch: &mut Batch,
+    ) {
+        // Puts the waitable back even if something in here panics.
+        let mut waitable = RunningEntity {
+            cell,
+            waitable: Some(waitable),
+        };
+
+        while let Some(entity) = &mut waitable.waitable {
+            if !entity.in_use() {
+                batch.give_up();
+                return;
+            }
+
+            let payload = &mut *self.payload;
+            // SAFETY: The entity was created for this pump, whose payload has the type
+            // that the entity expects.
+            let result = catch(|| unsafe { entity.try_execute(source.ready, payload) });
+
+            let execution = match result {
+                Ok(Ok(execution)) => execution,
+                Ok(Err(err)) => {
+                    self.shared.executor.report_error(err);
+                    batch.record_error();
+                    return;
+                }
+                Err(panic) => {
+                    self.shared.executor.report_panic(panic);
+                    batch.record_panic();
+                    return;
+                }
+            };
+
+            batch.record(&execution);
+            if !matches!(execution, Execution::NoWork) {
+                self.run_listeners();
+            }
+
+            if let Execution::Pending(future) = execution {
+                self.shared.executor.spawn_callback(future);
+            }
+
+            let is_over = !batch.may_continue()
+                || batch.taken >= MAX_BATCH
+                || self.phase.has_changed().unwrap_or(true);
+
+            if is_over {
+                return;
+            }
+        }
+    }
+
     fn run_listeners(&mut self) {
         let listeners = &self.shared.listeners;
         let payload = &mut *self.payload;
@@ -145,6 +362,11 @@ impl Pump {
 
 impl Drop for Pump {
     fn drop(&mut self) {
+        let cells = self.shared.entities.lock().unwrap().close();
+        for cell in cells {
+            cell.retire();
+        }
+
         self.leave();
         close_and_drain(&mut self.mailbox);
     }

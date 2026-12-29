@@ -1,13 +1,20 @@
-//! Tests for what the Tokio executor promises about when and where callbacks run.
+//! Tests for what the Tokio executor promises about when and where callbacks run. They
+//! publish within one process, so a message is available as soon as `publish` returns.
 
 use std::{
+    any::Any,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Barrier,
+        Arc, Barrier, Mutex,
     },
     thread,
     time::{Duration, Instant},
+};
+
+use ros_env::test_msgs::{
+    msg::{BasicTypes, Empty},
+    srv::{self, Empty_Request, Empty_Response},
 };
 
 use super::{pump::close_and_drain, TokioExecutorRuntime};
@@ -32,6 +39,33 @@ fn node(executor: &Executor, name: &str) -> Node {
         .unwrap()
 }
 
+fn message(number: i64) -> BasicTypes {
+    BasicTypes {
+        int64_value: number,
+        ..Default::default()
+    }
+}
+
+/// Spin until the condition is true. This is a single spin, because a callback that waits
+/// for another one would keep a shorter spin from ending.
+fn spin_until(executor: &mut Executor, condition: impl Fn() -> bool + Sync) {
+    let (sender, promise) = futures::channel::oneshot::channel();
+    thread::scope(|scope| {
+        let condition = &condition;
+        scope.spawn(move || {
+            let deadline = Instant::now() + LIMIT;
+            while !condition() && Instant::now() < deadline {
+                thread::sleep(Duration::from_micros(500));
+            }
+            let _ = sender.send(());
+        });
+
+        let options = SpinOptions::new().until_promise_resolved(promise);
+        assert_eq!(executor.spin(options), []);
+    });
+    assert!(condition(), "the condition never became true");
+}
+
 fn catch_spin(executor: &mut Executor) -> Option<String> {
     let result = catch_unwind(AssertUnwindSafe(|| {
         executor.spin(SpinOptions::new().timeout(LIMIT))
@@ -40,6 +74,77 @@ fn catch_spin(executor: &mut Executor) -> Option<String> {
     result
         .err()
         .map(|panic| panic.downcast_ref::<String>().unwrap().clone())
+}
+
+/// Every message arrives, in order and also under load.
+#[test]
+fn messages_arrive_in_order() {
+    const COUNT: i64 = 20_000;
+
+    let mut executor = executor_with_threads(4);
+    let node = node(&executor, "order");
+    let topic = "order".reliable().keep_all();
+    let publisher = node.create_publisher(topic).unwrap();
+
+    let received: [Arc<Mutex<Vec<i64>>>; 2] = Default::default();
+    let numbers = Arc::clone(&received[0]);
+    let _of_node = node.create_subscription(topic, move |msg: BasicTypes| {
+        numbers.lock().unwrap().push(msg.int64_value);
+    });
+    let numbers = Arc::clone(&received[1]);
+    let _of_worker = node
+        .create_worker(())
+        .create_subscription(topic, move |msg: BasicTypes| {
+            numbers.lock().unwrap().push(msg.int64_value);
+        });
+
+    while publisher.get_subscription_count().unwrap() < received.len() {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            for number in 0..COUNT {
+                publisher.publish(message(number)).unwrap();
+            }
+        });
+        spin_until(&mut executor, || {
+            let has_all =
+                |numbers: &Arc<Mutex<Vec<_>>>| numbers.lock().unwrap().len() >= COUNT as _;
+            received.iter().all(has_all)
+        });
+    });
+
+    for numbers in &received {
+        assert!(numbers.lock().unwrap().iter().copied().eq(0..COUNT));
+    }
+}
+
+/// Messages from before the subscription can arrive before its callback is registered with
+/// the middleware, so nothing reports them.
+#[test]
+fn messages_from_before_the_subscription_arrive() {
+    // Zenoh keeps at most 42 messages for late subscriptions.
+    const COUNT: i64 = 40;
+
+    let mut executor = executor_with_threads(4);
+    let node = node(&executor, "latched");
+    let topic = "latched".transient_local().reliable().keep_all();
+    let publisher = node.create_publisher(topic).unwrap();
+    for number in 0..COUNT {
+        publisher.publish(message(number)).unwrap();
+    }
+
+    let received: Arc<Mutex<Vec<i64>>> = Default::default();
+    let numbers = Arc::clone(&received);
+    let _subscription = node.create_subscription(topic, move |msg: BasicTypes| {
+        numbers.lock().unwrap().push(msg.int64_value);
+    });
+
+    spin_until(&mut executor, || {
+        received.lock().unwrap().len() >= COUNT as _
+    });
+    assert!(received.lock().unwrap().iter().copied().eq(0..COUNT));
 }
 
 /// Different workers run in parallel, and what belongs to one worker does not. Listeners see
@@ -75,6 +180,32 @@ fn only_different_workers_run_in_parallel() {
         let options = SpinOptions::new().timeout(LIMIT);
         assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
     }
+}
+
+/// One slow async request does not hold up the next one, not even with a single thread.
+#[test]
+fn async_requests_run_in_parallel() {
+    let mut executor = executor_with_threads(1);
+    let node = node(&executor, "parallel_requests");
+    let all_run = Arc::new(tokio::sync::Barrier::new(3));
+    let _service =
+        node.create_async_service::<srv::Empty, _>("barrier", move |_: Empty_Request| {
+            let all_run = Arc::clone(&all_run);
+            async move {
+                all_run.wait().await;
+                Empty_Response::default()
+            }
+        });
+
+    let client = node.create_client::<srv::Empty>("barrier").unwrap();
+    let responses: Vec<Promise<Empty_Response>> = (0..3)
+        .map(|_| client.call(Empty_Request::default()).unwrap())
+        .collect();
+    let all = executor.commands().run(async move {
+        futures::future::try_join_all(responses).await.unwrap();
+    });
+    let options = SpinOptions::new().timeout(LIMIT);
+    assert_eq!(executor.spin(options.until_promise_resolved(all)), []);
 }
 
 /// No message stays behind in the mailbox of a pump that goes away, or its promise would never
@@ -124,41 +255,46 @@ fn spin_async_works_everywhere() {
     });
 }
 
-/// Many short spins run everything, and nothing runs in between.
+/// Many short spins neither lose a message nor run a callback in between.
 #[test]
 fn nothing_runs_between_spins() {
     const COUNT: usize = 5_000;
 
     let mut executor = executor_with_threads(4);
     let node = node(&executor, "between_spins");
+    let topic = "between_spins".reliable().keep_all();
     let is_spinning = Arc::new(AtomicBool::new(false));
     let count = Arc::new(AtomicUsize::new(0));
-    let workers = [(); 4].map(|_| node.create_worker(()));
+    let mut subscriptions: Vec<Box<dyn Any>> = Vec::new();
+    for _ in 0..4 {
+        let is_spinning = Arc::clone(&is_spinning);
+        let count = Arc::clone(&count);
+        let worker = node.create_worker(());
+        subscriptions.push(Box::new(worker.create_subscription(
+            topic,
+            move |_: Empty| {
+                assert!(is_spinning.load(Ordering::SeqCst), "started after a spin");
+                if count.fetch_add(1, Ordering::SeqCst) % 1000 == 0 {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert!(is_spinning.load(Ordering::SeqCst), "the spin did not wait");
+            },
+        )));
+    }
 
+    let publisher = node.create_publisher(topic).unwrap();
     thread::scope(|scope| {
         scope.spawn(|| {
             for _ in 0..COUNT {
-                for worker in &workers {
-                    let is_spinning = Arc::clone(&is_spinning);
-                    let count = Arc::clone(&count);
-                    drop(worker.run(move |_| {
-                        assert!(is_spinning.load(Ordering::SeqCst), "started after a spin");
-                        if count.fetch_add(1, Ordering::SeqCst) % 1000 == 0 {
-                            thread::sleep(Duration::from_millis(1));
-                        }
-                        assert!(is_spinning.load(Ordering::SeqCst), "the spin did not wait");
-                    }));
-                }
+                publisher.publish(Empty::default()).unwrap();
             }
         });
 
         let deadline = Instant::now() + LIMIT;
-        for spins in 0.. {
-            if count.load(Ordering::SeqCst) == 4 * COUNT {
-                break;
-            }
+        let mut spins = 0_u64;
+        while count.load(Ordering::SeqCst) < 4 * COUNT {
             assert!(Instant::now() < deadline, "{count:?} after {spins} spins");
-
+            spins += 1;
             is_spinning.store(true, Ordering::SeqCst);
             let options = if spins % 2 == 0 {
                 SpinOptions::spin_once()
@@ -167,8 +303,10 @@ fn nothing_runs_between_spins() {
             };
             executor.spin(options.timeout(Duration::from_micros(100)));
             is_spinning.store(false, Ordering::SeqCst);
+            std::hint::spin_loop();
         }
     });
+    assert_eq!(count.load(Ordering::SeqCst), 4 * COUNT);
 }
 
 /// `spin_once` waits until something ran, and otherwise for its timeout.
@@ -204,5 +342,29 @@ fn panics_continue_out_of_spin() {
     for message in ["first", "second"] {
         drop(worker.run(move |_| panic!("{message}")));
         assert_eq!(catch_spin(&mut executor).as_deref(), Some(message));
+    }
+}
+
+/// The same is true for callbacks of primitives, and for async ones both before and after
+/// they were suspended.
+#[test]
+fn panics_of_callbacks_continue_out_of_spin() {
+    let mut executor = isolated_context().create_tokio_executor();
+    let node = node(&executor, "panics");
+    let _sync = node.create_subscription("sync_panic", |_: Empty| panic!("{}", "sync"));
+    let _async = node.create_async_subscription("async_panic", |message: BasicTypes| async move {
+        if message.int64_value == 1 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{}", "async");
+    });
+    let sync = node.create_publisher("sync_panic").unwrap();
+    let asynchronous = node.create_publisher("async_panic").unwrap();
+
+    for number in 0..2 {
+        sync.publish(Empty::default()).unwrap();
+        assert_eq!(catch_spin(&mut executor).as_deref(), Some("sync"));
+        asynchronous.publish(message(number)).unwrap();
+        assert_eq!(catch_spin(&mut executor).as_deref(), Some("async"));
     }
 }
