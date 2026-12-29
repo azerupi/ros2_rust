@@ -31,6 +31,9 @@ pub(super) struct Source {
     /// Only the pump uses this.
     is_probing: AtomicBool,
 
+    /// Set for a timer with a period of zero, which is due again right after it ran.
+    is_always_due: AtomicBool,
+
     pub(super) cell: Weak<EntityCell>,
     pump: Arc<PumpShared>,
 }
@@ -42,11 +45,14 @@ impl Source {
         cell: &Arc<EntityCell>,
         pump: &Arc<PumpShared>,
     ) -> Self {
+        let is_probing = kind != SourceKind::Alarm;
+
         Self {
             ready,
             kind,
-            credits: AtomicUsize::new(1),
-            is_probing: AtomicBool::new(true),
+            credits: AtomicUsize::new(usize::from(is_probing)),
+            is_probing: AtomicBool::new(is_probing),
+            is_always_due: AtomicBool::new(false),
             cell: Arc::downgrade(cell),
             pump: Arc::clone(pump),
         }
@@ -59,6 +65,7 @@ impl Source {
             RclPrimitiveKind::Client | RclPrimitiveKind::Service | RclPrimitiveKind::Event => {
                 &[(ReadyKind::Basic, SourceKind::Request)]
             }
+            RclPrimitiveKind::Timer => &[(ReadyKind::Basic, SourceKind::Alarm)],
             _ => &[],
         }
     }
@@ -69,6 +76,23 @@ impl Source {
         if self.credits.fetch_add(count, Ordering::AcqRel) == 0 {
             self.enqueue();
         }
+    }
+
+    /// Report an event unless an earlier one is still waiting or being handled.
+    pub(super) fn signal_if_idle(self: &Arc<Self>) {
+        let result = self
+            .credits
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
+
+        if result.is_ok() {
+            self.enqueue();
+        }
+    }
+
+    /// Make the pump keep running this once it was signaled, until it reports that there
+    /// is nothing to do.
+    pub(super) fn set_always_due(&self) {
+        self.is_always_due.store(true, Ordering::Relaxed);
     }
 
     /// Whether the user dropped the entity.
@@ -103,6 +127,8 @@ pub(super) enum SourceKind {
     /// Requests or responses. A take can fail although there is another one, so a
     /// failure only uses up one credit.
     Request,
+    /// A point in time. One run handles everything that is due.
+    Alarm,
 }
 
 /// Counts what happens to the credits of a source while the pump runs it.
@@ -115,6 +141,7 @@ pub(super) struct Batch {
     /// How many times something was executed, including without success.
     pub(super) taken: usize,
     pub(super) is_probing: bool,
+    is_always_due: bool,
     pub(super) did_work: bool,
 }
 
@@ -126,6 +153,7 @@ impl Batch {
             used: 0,
             taken: 0,
             is_probing: source.is_probing.load(Ordering::Relaxed),
+            is_always_due: source.is_always_due.load(Ordering::Relaxed),
             did_work: false,
         }
     }
@@ -137,12 +165,16 @@ impl Batch {
         match execution {
             Execution::NoWork => {
                 self.is_probing = false;
-                if self.kind == SourceKind::Topic {
+                self.is_always_due = false;
+                if self.kind != SourceKind::Request {
                     self.used = self.seen;
                 }
             }
             Execution::Ran | Execution::Pending(_) => {
                 self.did_work = true;
+                if self.kind == SourceKind::Alarm {
+                    self.used = self.seen;
+                }
             }
             Execution::Unknown => {
                 // Without knowing when it is empty there is no way to probe.
@@ -170,17 +202,18 @@ impl Batch {
     pub(super) fn give_up(&mut self) {
         self.used = self.seen;
         self.is_probing = false;
+        self.is_always_due = false;
     }
 
     /// Whether there may be more to take.
     pub(super) fn may_continue(&self) -> bool {
-        self.is_probing || self.used < self.seen
+        self.is_probing || (self.kind != SourceKind::Alarm && self.used < self.seen)
     }
 
     /// How many credits to give up. This is never more than what was seen, or the
-    /// counter would wrap. A probe that is not finished keeps one.
+    /// counter would wrap. A source that has to run again keeps one.
     fn used_credits(&self) -> usize {
-        let limit = self.seen - usize::from(self.is_probing);
+        let limit = self.seen - usize::from(self.is_probing || self.is_always_due);
 
         self.used.min(limit)
     }
@@ -190,13 +223,13 @@ impl Batch {
 mod tests {
     use super::*;
     use Execution::{NoWork, Ran, Unknown};
-    use SourceKind::{Request, Topic};
+    use SourceKind::{Alarm, Request, Topic};
 
     #[test]
     fn batches_settle_their_credits() {
         // The kind, the credits at the start, whether it probes, what happens, whether there
         // may be more afterwards, and the credits that were used.
-        let cases: [(_, _, _, &[Execution], _, _); 9] = [
+        let cases: [(_, _, _, &[Execution], _, _); 10] = [
             // Each item uses one credit.
             (Topic, 3, false, &[Ran], true, 1),
             (Topic, 3, false, &[Ran, Ran, Ran], false, 3),
@@ -204,6 +237,8 @@ mod tests {
             (Topic, 5, false, &[Ran, NoWork], false, 5),
             // A failed take of a request does not say anything about the others.
             (Request, 2, false, &[NoWork], true, 1),
+            // One run handles everything that is due.
+            (Alarm, 3, false, &[Ran], false, 3),
             // A probe goes on until nothing is left. It keeps its credit until then, and it
             // never uses more credits than it saw.
             (Topic, 1, true, &[Ran, Ran, Ran], true, 0),
@@ -223,6 +258,7 @@ mod tests {
                 used: 0,
                 taken: 0,
                 is_probing,
+                is_always_due: false,
                 did_work: false,
             };
             for execution in executions {

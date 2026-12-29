@@ -2,10 +2,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use super::pump::PumpShared;
+use super::{pump::PumpShared, source::Source};
 use crate::{OnReadyHandle, Waitable};
 
 /// The entities of a pump.
@@ -58,6 +58,8 @@ pub(super) struct EntityCell {
     pub(super) state: Mutex<EntityState>,
     /// Keeps the callback of the middleware registered.
     pub(super) on_ready: Mutex<Option<Box<dyn OnReadyHandle>>>,
+    /// The timer thread only has a weak reference.
+    pub(super) sources: OnceLock<Vec<Arc<Source>>>,
 }
 
 impl EntityCell {

@@ -1,6 +1,6 @@
 use crate::{
     clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*,
-    time::duration_to_nanoseconds, CallbackSlot, Node, RclPrimitive, RclPrimitiveHandle,
+    time::duration_to_nanoseconds, CallbackSlot, Execution, Node, RclPrimitive, RclPrimitiveHandle,
     RclPrimitiveKind, ReadyKind, ToLogParams, ToResult, Waitable, WaitableLifecycle, WorkScope,
     Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
@@ -121,6 +121,10 @@ impl<Scope: WorkScope> TimerState<Scope> {
             rcl_timer_cancel(&mut *rcl_timer)
         }
         .ok()?;
+
+        #[cfg(feature = "tokio-executor")]
+        self.handle.alarm.changed();
+
         Ok(cancel_result)
     }
 
@@ -204,7 +208,13 @@ impl<Scope: WorkScope> TimerState<Scope> {
             // to be passed in.
             rcl_timer_reset(&mut *rcl_timer)
         }
-        .ok()
+        .ok()?;
+        drop(rcl_timer);
+
+        #[cfg(feature = "tokio-executor")]
+        self.handle.alarm.changed();
+
+        Ok(())
     }
 
     /// Checks if the timer is ready (not canceled)
@@ -322,7 +332,12 @@ impl<Scope: WorkScope> TimerState<Scope> {
         .ok()?;
 
         let timer = Arc::new(TimerState {
-            handle: Arc::new(TimerHandle { rcl_timer, clock }),
+            handle: Arc::new(TimerHandle {
+                rcl_timer,
+                clock,
+                #[cfg(feature = "tokio-executor")]
+                alarm: Arc::default(),
+            }),
             callback: CallbackSlot::new(callback),
             last_elapse: Mutex::new(Duration::ZERO),
             lifecycle: Mutex::default(),
@@ -480,14 +495,29 @@ impl<Scope: WorkScope> RclPrimitive for TimerExecutable<Scope> {
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
-        ready.for_basic()?;
-        if let Some(timer) = self.timer.upgrade() {
-            if timer.is_ready()? {
-                timer.call(payload)?;
-            }
-        }
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.try_execute(ready, payload) }?;
 
         Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        ready.for_basic()?;
+        let Some(timer) = self.timer.upgrade() else {
+            return Ok(Execution::NoWork);
+        };
+
+        if !timer.is_ready()? {
+            return Ok(Execution::NoWork);
+        }
+
+        timer.call(payload)?;
+
+        Ok(Execution::Ran)
     }
 
     fn kind(&self) -> RclPrimitiveKind {
@@ -496,6 +526,18 @@ impl<Scope: WorkScope> RclPrimitive for TimerExecutable<Scope> {
 
     fn handle(&self) -> RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::Timer(self.handle.rcl_timer.lock().unwrap())
+    }
+
+    #[cfg(feature = "tokio-executor")]
+    #[allow(private_interfaces)]
+    fn alarm(&self) -> Option<crate::executor::Alarm> {
+        let timer = Arc::clone(&self.handle.rcl_timer);
+
+        Some(crate::executor::Alarm {
+            status: Arc::new(move || alarm_status(&timer.lock().unwrap())),
+            clock: self.handle.clock.clone(),
+            handle: Arc::clone(&self.handle.alarm),
+        })
     }
 }
 
@@ -521,11 +563,41 @@ fn rcl_duration(duration_value_ns: i64) -> Result<Duration, RclrsError> {
 pub(crate) struct TimerHandle {
     pub(crate) rcl_timer: Arc<Mutex<rcl_timer_t>>,
     clock: Clock,
+    #[cfg(feature = "tokio-executor")]
+    alarm: Arc<crate::executor::AlarmHandle>,
+}
+
+/// Returns `None` if the timer is canceled.
+#[cfg(feature = "tokio-executor")]
+fn alarm_status(timer: &rcl_timer_t) -> Result<Option<crate::executor::AlarmStatus>, RclrsError> {
+    let mut is_canceled = false;
+    let mut remaining = 0;
+    let mut period = 0;
+    // SAFETY: The timer is locked and was initialized. If it was finalized since then,
+    // rcl notices and returns an error. The outputs outlive the calls.
+    unsafe {
+        rcl_timer_is_canceled(timer, &mut is_canceled).ok()?;
+        if is_canceled {
+            return Ok(None);
+        }
+
+        rcl_timer_get_time_until_next_call(timer, &mut remaining).ok()?;
+        rcl_timer_get_period(timer, &mut period).ok()?;
+    }
+
+    Ok(Some(crate::executor::AlarmStatus {
+        remaining,
+        period: Some(period),
+    }))
 }
 
 /// 'Drop' trait implementation to be able to release the resources
 impl Drop for TimerHandle {
     fn drop(&mut self) {
+        // The timer thread has to forget this timer before it is finalized below.
+        #[cfg(feature = "tokio-executor")]
+        self.alarm.remove();
+
         // Finalizing the timer removes its jump callback from the clock, so nobody
         // else may use the clock at the same time. Creating a timer takes these locks
         // in the same order.
@@ -546,7 +618,10 @@ unsafe impl Send for rcl_timer_t {}
 #[cfg(test)]
 mod tests {
     use super::TimerExecutable;
-    use crate::{test_helpers::isolated_context, *};
+    use crate::{
+        test_helpers::{isolated_context, test_on_all_executors},
+        *,
+    };
     use std::{
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -564,9 +639,12 @@ mod tests {
         assert_sync::<TimerState<Node>>();
     }
 
-    #[test]
-    fn timers_run_at_their_rate() {
-        let mut executor = isolated_context().create_basic_executor();
+    test_on_all_executors!(
+        timers_run_at_their_rate,
+        canceled_timers_continue_after_a_reset,
+    );
+
+    fn timers_run_at_their_rate(mut executor: Executor) {
         let node = executor.create_node("timer_rates").unwrap();
         let counts: [Arc<AtomicUsize>; 4] = Default::default();
         let start = Instant::now();
@@ -594,9 +672,7 @@ mod tests {
         assert_eq!(once, 1);
     }
 
-    #[test]
-    fn canceled_timers_continue_after_a_reset() {
-        let mut executor = isolated_context().create_basic_executor();
+    fn canceled_timers_continue_after_a_reset(mut executor: Executor) {
         let node = executor.create_node("timer_reset").unwrap();
         let count = Arc::new(AtomicUsize::new(0));
         let count_cb = Arc::clone(&count);

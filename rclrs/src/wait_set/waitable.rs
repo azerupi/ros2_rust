@@ -91,6 +91,12 @@ impl Waitable {
         unsafe { self.primitive.try_execute(ready, payload) }
     }
 
+    /// See [`RclPrimitive::alarm`].
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) fn alarm(&self) -> Option<crate::executor::Alarm> {
+        self.primitive.alarm()
+    }
+
     /// Used by an event-driven executor to learn when the owning entity is dropped.
     #[cfg(feature = "tokio-executor")]
     pub(crate) fn retire_hook(&self) -> Arc<RetireHook> {

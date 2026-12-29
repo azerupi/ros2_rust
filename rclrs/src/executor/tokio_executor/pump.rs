@@ -26,7 +26,7 @@ use tokio::{
 
 use super::{
     entity::{Entities, EntityCell, EntityState, RunningEntity},
-    source::{Batch, Source},
+    source::{Batch, Source, SourceKind},
     spin::{ExecutorShared, Panic, PassTicket, Phase},
 };
 use crate::{
@@ -95,15 +95,17 @@ impl PumpShared {
         &self.executor
     }
 
-    /// Hand an entity to this pump and connect it to the middleware.
+    /// Hand an entity to this pump and connect it to whatever tells that it is ready.
     pub(super) fn add_entity(self: &Arc<Self>, waitable: Waitable) {
         let kind = waitable.kind();
+        let alarm = waitable.alarm();
         let retire_hook = waitable.retire_hook();
         let cell = Arc::new(EntityCell {
             id: self.entities.lock().unwrap().next_id(),
             pump: Arc::downgrade(self),
             state: Mutex::new(EntityState::Running),
             on_ready: Mutex::default(),
+            sources: OnceLock::new(),
         });
 
         let sources: Vec<_> = Source::kinds(kind)
@@ -129,7 +131,7 @@ impl PumpShared {
         // The middleware cannot tell when a guard condition is triggered. The ones that wake
         // up a wait set are not needed here. The one that reports changes of the graph would
         // be, but everyone who waits for such a change also checks for it periodically.
-        if !is_connected && kind != RclPrimitiveKind::GuardCondition {
+        if !is_connected && alarm.is_none() && kind != RclPrimitiveKind::GuardCondition {
             log_error!(
                 "rclrs.executor.tokio_executor",
                 "The Tokio executor cannot find out when a primitive is ready, so it will \
@@ -138,6 +140,7 @@ impl PumpShared {
         }
 
         *cell.on_ready.lock().unwrap() = on_ready;
+        let _ = cell.sources.set(sources.clone());
         *cell.state.lock().unwrap() = EntityState::Idle(waitable);
 
         if !self.entities.lock().unwrap().insert(&cell) {
@@ -154,10 +157,16 @@ impl PumpShared {
             }
         }));
 
+        if let Some(alarm) = alarm {
+            if let Some(source) = sources.iter().find(|s| s.kind == SourceKind::Alarm) {
+                self.executor.timers.register(alarm, source);
+            }
+        }
+
         if is_connected {
             // These sources start with one credit that nobody has queued yet. It makes
             // the pump look for samples that arrived before the callback was set.
-            for source in &sources {
+            for source in sources.iter().filter(|s| s.kind != SourceKind::Alarm) {
                 source.enqueue();
             }
         }

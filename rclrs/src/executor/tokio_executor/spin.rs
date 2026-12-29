@@ -30,7 +30,7 @@ use tokio::{
     task,
 };
 
-use super::pump::PumpShared;
+use super::{pump::PumpShared, timer_scheduler::TimerScheduler};
 use crate::{log_error, Context, Promise, RclReturnCode, RclrsError, SpinConditions};
 
 /// How often a spin checks for changes that nothing announces, which is only the
@@ -68,6 +68,10 @@ pub(super) struct ExecutorShared {
     pass_did_work: AtomicBool,
 
     pumps: Mutex<PumpList>,
+
+    /// Drives everything that has no callback in the middleware.
+    pub(super) timers: TimerScheduler,
+
     outcome: Mutex<Outcome>,
 
     /// Set together with an entry in `outcome`, and ends the spin.
@@ -88,6 +92,7 @@ impl ExecutorShared {
             work_available: AtomicBool::new(false),
             pass_did_work: AtomicBool::new(false),
             pumps: Mutex::default(),
+            timers: TimerScheduler::default(),
             outcome: Mutex::default(),
             failed: AtomicBool::new(false),
         })

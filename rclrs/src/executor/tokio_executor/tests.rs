@@ -377,6 +377,36 @@ fn passes_run_what_is_ready() {
     }
 }
 
+/// A timer without a period runs again and again, without starving anything else, until it is
+/// canceled.
+#[test]
+fn timers_can_have_no_period() {
+    let mut executor = executor_with_threads(1);
+    let node = node(&executor, "zero_period");
+    let counts: [Arc<AtomicUsize>; 2] = Default::default();
+    let [timer, _other] = [0, 1].map(|i| {
+        let count = Arc::clone(&counts[i]);
+        let callback = move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        };
+
+        node.create_timer_repeating(Duration::from_millis(i as u64), callback)
+            .unwrap()
+    });
+    let mut spin = || {
+        executor.spin(SpinOptions::new().timeout(Duration::from_millis(100)));
+
+        [0, 1].map(|i| counts[i].swap(0, Ordering::Relaxed))
+    };
+
+    let [zero, other] = spin();
+    assert!(zero > 100 && other > 20, "{zero} {other}");
+    timer.cancel().unwrap();
+    assert_eq!(spin()[0], 0);
+    timer.reset().unwrap();
+    assert!(spin()[0] > 100);
+}
+
 /// A panic comes out of the spin in which it happens. The executor can go on after that.
 #[test]
 fn panics_continue_out_of_spin() {
