@@ -7,9 +7,10 @@ use std::{
 use rosidl_runtime_rs::{Message, RmwMessage};
 
 use crate::{
-    error::ToResult, log_error, qos::QoSProfile, rcl_bindings::*, IntoPrimitiveOptions, Node,
-    NodeHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
-    Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    error::ToResult, log_error, qos::QoSProfile, rcl_bindings::*, CallbackSlot,
+    IntoPrimitiveOptions, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
+    RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_subscription_callback;
@@ -79,11 +80,9 @@ where
 {
     /// This handle is used to access the data that rcl holds for this subscription.
     handle: Arc<SubscriptionHandle>,
-    /// This allows us to replace the callback in the subscription task.
-    ///
-    /// Holding onto this sender will keep the subscription task alive. Once
-    /// this sender is dropped, the subscription task will end itself.
-    callback: Arc<Mutex<AnySubscriptionCallback<T, Scope::Payload>>>,
+    /// The callback, shared with the primitive in the executor so that it can be
+    /// replaced here.
+    callback: Arc<CallbackSlot<AnySubscriptionCallback<T, Scope::Payload>>>,
     /// Holding onto this keeps the waiter for this subscription alive in the
     /// wait set of the executor.
     #[allow(unused)]
@@ -132,7 +131,7 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let SubscriptionOptions { topic, qos } = options.into();
-        let callback = Arc::new(Mutex::new(callback));
+        let callback = Arc::new(CallbackSlot::new(callback));
 
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_subscription = unsafe { rcl_get_zero_initialized_subscription() };
@@ -201,7 +200,7 @@ impl<T: Message> SubscriptionState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_callback<Args>(&self, callback: impl IntoNodeSubscriptionCallback<T, Args>) {
         let callback = callback.into_node_subscription_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 
     /// Set the callback of this subscription, replacing the callback that was
@@ -213,7 +212,7 @@ impl<T: Message> SubscriptionState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_async_callback<Args>(&self, callback: impl IntoAsyncSubscriptionCallback<T, Args>) {
         let callback = callback.into_async_subscription_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 }
 
@@ -229,7 +228,7 @@ impl<T: Message, Payload: 'static + Send + Sync> SubscriptionState<T, Worker<Pay
         callback: impl IntoWorkerSubscriptionCallback<T, Payload, Args>,
     ) {
         let callback = callback.into_worker_subscription_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 }
 
@@ -267,7 +266,7 @@ impl<'a, T: IntoPrimitiveOptions<'a>> From<T> for SubscriptionOptions<'a> {
 
 struct SubscriptionExecutable<T: Message, Payload> {
     handle: Arc<SubscriptionHandle>,
-    callback: Arc<Mutex<AnySubscriptionCallback<T, Payload>>>,
+    callback: Arc<CallbackSlot<AnySubscriptionCallback<T, Payload>>>,
     commands: Arc<WorkerCommands>,
 }
 
@@ -281,10 +280,11 @@ where
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self.handle, payload, &self.commands)
+        let Some(mut callback) = self.callback.take() else {
+            return Ok(());
+        };
+
+        callback.execute(&self.handle, payload, &self.commands)
     }
 
     fn kind(&self) -> RclPrimitiveKind {
