@@ -22,6 +22,7 @@
 
 mod entity;
 mod pump;
+mod slice;
 mod source;
 mod spin;
 #[cfg(test)]

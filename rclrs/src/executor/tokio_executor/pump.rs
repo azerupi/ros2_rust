@@ -14,6 +14,7 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     task::{Context, Poll, Waker},
+    time::Instant,
 };
 
 use futures::future::BoxFuture;
@@ -27,6 +28,7 @@ use tokio::{
 
 use super::{
     entity::{Entities, EntityCell, EntityState, RunningEntity},
+    slice::{Slice, MAX_SLICE},
     source::{Batch, Source, SourceKind},
     spin::{catch_unwind, poll_once, ExecutorShared, Panic, PassTicket, Phase},
 };
@@ -35,8 +37,9 @@ use crate::{
     WeakActivityListener,
 };
 
-/// How many callbacks one source may run before the others get a turn.
-const MAX_BATCH: usize = 64;
+/// How many callbacks one source may run before the others get a turn, and how many a
+/// pump may run before it lets other tasks of the runtime run.
+pub(super) const MAX_BATCH: usize = 64;
 
 /// The part of a pump that others can access.
 pub(super) struct PumpShared {
@@ -92,6 +95,7 @@ impl PumpShared {
             is_in_pass: false,
             can_be_poisoned,
             is_poisoned: false,
+            slice: Slice::new(),
         };
         let task = executor.handle().spawn(pump.run());
         let _ = shared.task.set(task.id());
@@ -327,12 +331,22 @@ struct Pump {
 
     can_be_poisoned: bool,
     is_poisoned: bool,
+
+    slice: Slice,
 }
 
 impl Pump {
     async fn run(mut self) {
-        // Tokio makes this give way to other tasks if there is always a message.
-        while let Some(message) = self.mailbox.recv().await {
+        while let Some(message) = self.next_message().await {
+            // Do this while holding a message. If this thread has nothing else to do, it
+            // then takes tasks from threads that have too many. See `Slice`.
+            if self.slice.is_used_up() {
+                task::yield_now().await;
+                self.slice = Slice::new();
+                // The message in hand already belongs to the new slice.
+                self.slice.has_message = true;
+            }
+
             match message {
                 Message::Ready(source) => {
                     if self.enter(Some(&source)).await {
@@ -357,6 +371,16 @@ impl Pump {
                 return self.wait_as_poisoned().await;
             }
         }
+    }
+
+    async fn next_message(&mut self) -> Option<Message> {
+        if let Ok(message) = self.mailbox.try_recv() {
+            return Some(message);
+        }
+
+        self.slice.pause();
+
+        self.mailbox.recv().await
     }
 
     /// Do nothing but wait for the worker to be dropped.
@@ -419,6 +443,7 @@ impl Pump {
     }
 
     fn run_task(&mut self, task: PayloadTask) {
+        self.slice.callbacks += 1;
         let payload = &mut *self.payload;
         if let Err(panic) = catch(|| task(payload)) {
             self.handle_panic(panic);
@@ -467,6 +492,10 @@ impl Pump {
             waitable: Some(waitable),
         };
 
+        // A single message does not need the clock.
+        let may_be_long = batch.is_probing || batch.seen > 1;
+        let started = may_be_long.then(Instant::now);
+
         loop {
             let entity = waitable.waitable.as_mut()?;
             if !entity.in_use() {
@@ -478,6 +507,7 @@ impl Pump {
             // SAFETY: The entity was created for this pump, whose payload has the type
             // that the entity expects.
             let result = catch(|| unsafe { entity.try_execute(source.ready, payload) });
+            self.slice.callbacks += 1;
 
             let execution = match result {
                 Ok(Ok(execution)) => execution,
@@ -509,6 +539,7 @@ impl Pump {
 
             let is_over = !batch.may_continue()
                 || batch.taken >= MAX_BATCH
+                || started.is_some_and(|started| started.elapsed() >= MAX_SLICE)
                 || self.is_poisoned
                 || self.phase.has_changed().unwrap_or(true);
 

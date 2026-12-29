@@ -422,6 +422,50 @@ fn passes_run_what_is_ready() {
     }
 }
 
+/// Threads that are all busy still share the work evenly. Three endless chains cannot be
+/// split over two threads, so one of them would run twice as fast as the others if they
+/// stayed where they are.
+#[test]
+fn busy_chains_get_equal_shares() {
+    const CHAINS: usize = 3;
+
+    let mut executor = executor_with_threads(2);
+    let node = node(&executor, "equal_shares");
+    let counts: Arc<[AtomicUsize; CHAINS]> = Default::default();
+    let mut keep = Vec::new();
+
+    for i in 0..CHAINS {
+        let topics = [format!("ping_{i}"), format!("pong_{i}")];
+        for (from, to) in [(0, 1), (1, 0)] {
+            let publisher = node
+                .create_publisher::<BasicTypes>(topics[to].as_str().reliable())
+                .unwrap();
+
+            let counts = Arc::clone(&counts);
+            let worker = node.create_worker(());
+            let subscription = worker
+                .create_subscription(topics[from].as_str().reliable(), move |msg: BasicTypes| {
+                    counts[i].fetch_add(1, Ordering::Relaxed);
+                    publisher.publish(msg).unwrap();
+                })
+                .unwrap();
+            keep.push((worker, subscription));
+        }
+
+        let start = node
+            .create_publisher::<BasicTypes>(topics[0].as_str().reliable())
+            .unwrap();
+        start.publish(message(0)).unwrap();
+    }
+
+    executor.spin(SpinOptions::new().timeout(Duration::from_millis(500)));
+
+    let counts: Vec<_> = counts.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    let (min, max) = (counts.iter().min().unwrap(), counts.iter().max().unwrap());
+    assert!(*min > 100, "{counts:?}");
+    assert!(max * 2 < min * 3, "unequal shares: {counts:?}");
+}
+
 /// A timer without a period runs again and again, without starving anything else, until it is
 /// canceled.
 #[test]
