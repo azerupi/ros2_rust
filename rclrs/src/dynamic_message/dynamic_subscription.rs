@@ -14,9 +14,9 @@ use super::{
 };
 use crate::{
     error::TakeFailedAsNone, rcl_bindings::*, CallbackSlot, MessageInfo, Node, NodeHandle,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, SubscriptionHandle,
-    SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    OnReadyHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
+    SubscriptionHandle, SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope,
+    Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 /// Struct for receiving messages whose type is not known at compile time.
@@ -242,6 +242,17 @@ impl<Payload: 'static> RclPrimitive for DynamicSubscriptionExecutable<Payload> {
 
     fn handle(&self) -> RclPrimitiveHandle {
         RclPrimitiveHandle::Subscription(self.handle.lock())
+    }
+
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let registration = self
+            .handle
+            .register_on_ready(move |n| on_ready(ReadyKind::Basic, n))?;
+
+        Ok(Some(Box::new(registration)))
     }
 }
 

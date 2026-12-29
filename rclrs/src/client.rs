@@ -8,9 +8,10 @@ use std::{
 use rosidl_runtime_rs::Message;
 
 use crate::{
-    error::ToResult, log_fatal, rcl_bindings::*, IntoPrimitiveOptions, MessageCow, Node, Promise,
-    QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclReturnCode, RclrsError,
-    ReadyKind, ServiceInfo, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    error::ToResult, log_fatal, rcl_bindings::*, IntoPrimitiveOptions, MessageCow, Node,
+    OnReadyHandle, OnReadyRegistration, Promise, QoSProfile, RclPrimitive, RclPrimitiveHandle,
+    RclPrimitiveKind, RclReturnCode, RclrsError, ReadyKind, ServiceInfo, Waitable,
+    WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 
 // The API for service introspection was added in Jazzy.
@@ -467,6 +468,22 @@ where
 
     fn kind(&self) -> RclPrimitiveKind {
         RclPrimitiveKind::Client
+    }
+
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let registration = OnReadyRegistration::new(
+            Arc::clone(&self.handle),
+            // SAFETY: The caller provides a valid callback, and the handle is valid.
+            |handle, callback, data| unsafe {
+                rcl_client_set_on_new_response_callback(&*handle.lock(), callback, data)
+            },
+            move |n| on_ready(ReadyKind::Basic, n),
+        )?;
+
+        Ok(Some(Box::new(registration)))
     }
 }
 

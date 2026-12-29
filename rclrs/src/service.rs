@@ -10,9 +10,10 @@ use rosidl_runtime_rs::{Message, Service as ServiceIDL};
 use crate::{
     error::{TakeFailedAsNone, ToResult},
     rcl_bindings::*,
-    CallbackSlot, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle, NodeState, QoSProfile,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, Waitable,
-    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    CallbackSlot, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle, NodeState,
+    OnReadyHandle, OnReadyRegistration, QoSProfile, RclPrimitive, RclPrimitiveHandle,
+    RclPrimitiveKind, RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker,
+    WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_service_callback;
@@ -343,6 +344,22 @@ where
 
     fn handle(&self) -> RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::Service(self.handle.lock())
+    }
+
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let registration = OnReadyRegistration::new(
+            Arc::clone(&self.handle),
+            // SAFETY: The caller provides a valid callback, and the handle is valid.
+            |handle, callback, data| unsafe {
+                rcl_service_set_on_new_request_callback(&*handle.lock(), callback, data)
+            },
+            move |n| on_ready(ReadyKind::Basic, n),
+        )?;
+
+        Ok(Some(Box::new(registration)))
     }
 }
 
