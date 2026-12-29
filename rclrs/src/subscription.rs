@@ -542,8 +542,10 @@ impl Drop for SubscriptionHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::*;
+    use crate::{test_helpers::*, Executor};
     use ros_env::test_msgs::msg;
+
+    test_on_all_executors!(node_callbacks_are_stateful_and_can_wait_for_their_node);
 
     #[test]
     fn traits() {
@@ -819,14 +821,12 @@ mod tests {
 
     /// Synchronous callbacks of a node can change their state, and they can wait for the
     /// response of a service through a client of the same node.
-    #[test]
-    fn node_callbacks_are_stateful_and_can_wait_for_their_node() {
-        use crate::{Client, Context, CreateBasicExecutor, Promise, SpinOptions};
+    fn node_callbacks_are_stateful_and_can_wait_for_their_node(mut executor: Executor) {
+        use crate::{Client, Promise, SpinOptions};
         use futures::StreamExt;
         use ros_env::test_msgs::srv::{Empty, Empty_Request, Empty_Response};
         use std::{sync::mpsc, thread, time::Duration};
 
-        let mut executor = Context::default().create_basic_executor();
         let node = executor.create_node("stateful_subscriptions").unwrap();
         let worker = node.create_worker(());
         let _service = worker

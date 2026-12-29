@@ -26,6 +26,7 @@ use futures::{
 use tokio::{
     runtime::Handle,
     sync::{watch, Notify},
+    task,
 };
 
 use crate::{log_error, Context, Promise, RclReturnCode, RclrsError, SpinConditions};
@@ -41,6 +42,10 @@ pub(super) type Panic = Box<dyn Any + Send>;
 pub(super) struct ExecutorShared {
     /// Where the pumps and all async callbacks run.
     handle: Handle,
+
+    /// Whether another thread of the runtime could take over a queued task. See
+    /// [`kick`][Self::kick].
+    has_other_workers: bool,
 
     phase: watch::Sender<Phase>,
 
@@ -68,6 +73,7 @@ impl ExecutorShared {
         let (phase, _) = watch::channel(Phase::Paused);
 
         Arc::new(Self {
+            has_other_workers: handle.metrics().num_workers() > 1,
             handle,
             phase,
             active: AtomicUsize::new(0),
@@ -288,6 +294,34 @@ impl ExecutorShared {
                 shared.report_panic(panic);
             }
         });
+        self.kick(None);
+    }
+
+    /// Run a future that does not belong to a callback and may run at any time.
+    pub(super) fn spawn(&self, future: BoxFuture<'static, ()>) {
+        self.handle.spawn(future);
+        self.kick(None);
+    }
+
+    /// Make a task that was just woken by the current task available to the other
+    /// threads of the runtime.
+    ///
+    /// Tokio keeps the task that was woken last in a slot that other threads cannot
+    /// steal from, because it expects the current task to finish soon. A callback that
+    /// calls a service and then blocks until the response arrives would wait forever,
+    /// since the service is stuck behind it. Spawning an empty task takes over the slot
+    /// and moves the real one to the queue where others find it. A single reusable task
+    /// cannot do this: waking it again while it is still queued has no effect.
+    ///
+    /// `target` is the woken task. There is nothing to do if it woke itself.
+    pub(super) fn kick(&self, target: Option<task::Id>) {
+        if !self.has_other_workers {
+            return;
+        }
+
+        if task::try_id().is_some_and(|current| Some(current) != target) {
+            self.handle.spawn(std::future::ready(()));
+        }
     }
 }
 

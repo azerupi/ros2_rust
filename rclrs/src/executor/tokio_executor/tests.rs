@@ -23,7 +23,7 @@ use crate::{test_helpers::isolated_context, *};
 /// Long enough for anything that should happen, so it only matters when a test fails.
 const LIMIT: Duration = Duration::from_secs(10);
 
-fn executor_with_threads(threads: usize) -> Executor {
+pub(crate) fn executor_with_threads(threads: usize) -> Executor {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
         .enable_all()

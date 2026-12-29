@@ -9,7 +9,7 @@ use std::{
     future::Future,
     panic::AssertUnwindSafe,
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context, Waker},
 };
 
@@ -18,7 +18,7 @@ use tokio::{
         mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
         watch, Notify,
     },
-    task::unconstrained,
+    task::{self, unconstrained},
 };
 
 use super::{
@@ -41,6 +41,9 @@ pub(super) struct PumpShared {
     entities: Mutex<Entities>,
     listeners: Mutex<Vec<WeakActivityListener>>,
 
+    /// The task that runs the pump.
+    task: OnceLock<task::Id>,
+
     /// Wakes a pump that waits for its turn while it holds a message, because it does not
     /// look at its mailbox then.
     finish: Notify,
@@ -55,6 +58,7 @@ impl PumpShared {
             mailbox,
             entities: Mutex::default(),
             listeners: Mutex::default(),
+            task: OnceLock::new(),
             finish: Notify::new(),
         });
 
@@ -65,7 +69,8 @@ impl PumpShared {
             phase: executor.subscribe(),
             is_active: false,
         };
-        executor.handle().spawn(pump.run());
+        let task = executor.handle().spawn(pump.run());
+        let _ = shared.task.set(task.id());
 
         shared
     }
@@ -177,10 +182,16 @@ impl PumpShared {
     /// Queue a source that has credits.
     pub(super) fn send_source(&self, source: Arc<Source>) {
         let _ = self.mailbox.send(Message::Ready(source));
+        self.kick();
     }
 
     pub(super) fn send_task(&self, task: PayloadTask) {
         let _ = self.mailbox.send(Message::Task(task));
+        self.kick();
+    }
+
+    fn kick(&self) {
+        self.executor.kick(self.task.get().copied());
     }
 
     pub(super) fn add_listener(&self, listener: WeakActivityListener) {

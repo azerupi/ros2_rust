@@ -563,7 +563,9 @@ impl From<ServiceIntrospectionState> for rcl_service_introspection_state_e {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_helpers::*;
+    use crate::{test_helpers::*, Executor};
+
+    test_on_all_executors!(node_callback_is_stateful_and_can_wait_for_its_node);
 
     #[test]
     fn traits() {
@@ -611,13 +613,11 @@ mod tests {
 
     /// A synchronous callback of a node can change its state, and it can wait for the
     /// response of another service through a client of the same node.
-    #[test]
-    fn node_callback_is_stateful_and_can_wait_for_its_node() {
-        use crate::{Context, CreateBasicExecutor, Promise, SpinOptions};
+    fn node_callback_is_stateful_and_can_wait_for_its_node(mut executor: Executor) {
+        use crate::{Promise, SpinOptions};
         use ros_env::test_msgs::srv::{BasicTypes, BasicTypes_Request, BasicTypes_Response};
         use std::{sync::mpsc, thread, time::Duration};
 
-        let mut executor = Context::default().create_basic_executor();
         let node = executor.create_node("node_service_callback").unwrap();
         let worker = node.create_worker(());
         let _inner_service = worker
