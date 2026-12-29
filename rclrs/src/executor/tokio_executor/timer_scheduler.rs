@@ -228,6 +228,11 @@ impl Shared {
 
     /// The timer thread.
     fn run(&self) {
+        #[cfg(windows)]
+        let _timer_resolution = WindowsTimerResolution::raise();
+        #[cfg(target_os = "linux")]
+        minimize_timer_slack();
+
         let mut state = self.lock();
         while !state.is_shutdown {
             if std::mem::take(&mut state.is_clock_changed) {
@@ -253,6 +258,26 @@ impl Shared {
             };
         }
     }
+}
+
+/// Linux may wake a sleeping thread up to 50 us late by default, to combine wakeups. Ask
+/// it not to do that for the current thread.
+#[cfg(target_os = "linux")]
+fn minimize_timer_slack() {
+    use std::ffi::{c_int, c_ulong};
+
+    const PR_SET_TIMERSLACK: c_int = 29;
+    const ONE_NANOSECOND: c_ulong = 1;
+    const UNUSED: c_ulong = 0;
+
+    extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    // SAFETY: This option takes one `unsigned long` and only affects the current thread. A
+    // libc may read all four arguments whatever the option is, so they have to be there.
+    // If it fails, timers are just less precise.
+    unsafe { prctl(PR_SET_TIMERSLACK, ONE_NANOSECOND, UNUSED, UNUSED, UNUSED) };
 }
 
 #[derive(Default)]
@@ -405,6 +430,43 @@ enum Next {
     WhenChanged,
     /// The entity is gone.
     Never,
+}
+
+/// By default Windows only wakes a sleeping thread every 15.6 ms. Ask for 1 ms while the
+/// timer thread runs.
+#[cfg(windows)]
+struct WindowsTimerResolution {
+    is_active: bool,
+}
+
+#[cfg(windows)]
+impl WindowsTimerResolution {
+    fn raise() -> Self {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+
+        // SAFETY: This only takes a number.
+        let is_active = unsafe { timeBeginPeriod(1) } == 0;
+
+        Self { is_active }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsTimerResolution {
+    fn drop(&mut self) {
+        if self.is_active {
+            #[link(name = "winmm")]
+            extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+
+            // SAFETY: This belongs to the successful call of `timeBeginPeriod`.
+            unsafe { timeEndPeriod(1) };
+        }
+    }
 }
 
 #[cfg(test)]
