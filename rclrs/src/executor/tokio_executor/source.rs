@@ -19,7 +19,7 @@ use super::{
     entity::{EntityCell, EntityState},
     pump::PumpShared,
 };
-use crate::{Execution, RclPrimitiveKind, ReadyKind};
+use crate::{ActionClientReady, ActionServerReady, Execution, RclPrimitiveKind, ReadyKind};
 
 /// A part of an entity that can become ready on its own. See the module docs.
 pub(super) struct Source {
@@ -60,13 +60,28 @@ impl Source {
 
     /// The sources that a primitive consists of.
     pub(super) fn kinds(kind: RclPrimitiveKind) -> &'static [(ReadyKind, SourceKind)] {
+        use ReadyKind::{ActionClient, ActionServer, Basic};
+        use SourceKind::{Alarm, Request, Topic};
+
         match kind {
-            RclPrimitiveKind::Subscription => &[(ReadyKind::Basic, SourceKind::Topic)],
+            RclPrimitiveKind::Subscription => &[(Basic, Topic)],
             RclPrimitiveKind::Client | RclPrimitiveKind::Service | RclPrimitiveKind::Event => {
-                &[(ReadyKind::Basic, SourceKind::Request)]
+                &[(Basic, Request)]
             }
-            RclPrimitiveKind::Timer => &[(ReadyKind::Basic, SourceKind::Alarm)],
-            _ => &[],
+            RclPrimitiveKind::Timer => &[(Basic, Alarm)],
+            RclPrimitiveKind::GuardCondition => &[],
+            RclPrimitiveKind::ActionServer => &[
+                (ActionServer(ActionServerReady::GOAL_REQUEST), Request),
+                (ActionServer(ActionServerReady::CANCEL_REQUEST), Request),
+                (ActionServer(ActionServerReady::RESULT_REQUEST), Request),
+            ],
+            RclPrimitiveKind::ActionClient => &[
+                (ActionClient(ActionClientReady::FEEDBACK), Topic),
+                (ActionClient(ActionClientReady::STATUS), Topic),
+                (ActionClient(ActionClientReady::GOAL_RESPONSE), Request),
+                (ActionClient(ActionClientReady::CANCEL_RESPONSE), Request),
+                (ActionClient(ActionClientReady::RESULT_RESPONSE), Request),
+            ],
         }
     }
 

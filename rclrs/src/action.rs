@@ -256,13 +256,27 @@ fn empty_goal_status_array() -> DropGuard<rcl_action_goal_status_array_t> {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use crate::{test_helpers::test_on_all_executors, *};
     use futures::StreamExt;
     use ros_env::example_interfaces::action::{
         Fibonacci, Fibonacci_Feedback, Fibonacci_Goal, Fibonacci_Result,
     };
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        future::Future,
+        sync::{mpsc, Arc},
+        time::{Duration, Instant},
+    };
     use tokio::sync::mpsc::unbounded_channel;
+
+    test_on_all_executors!(
+        test_action_server_availability,
+        test_action_success_streaming,
+        test_action_cancel,
+        test_action_cancel_rejection,
+        test_action_slow_cancel,
+        goal_callbacks_can_replace_themselves,
+        feedback_is_rejected_after_the_goal_ended,
+    );
 
     /// Regression: the action server's expired-goals timer borrows the node's
     /// clock by raw pointer (`rcl_action_server_init`), and
@@ -303,10 +317,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_action_server_availability() {
-        let mut executor = Context::default().create_basic_executor();
-
+    fn test_action_server_availability(mut executor: Executor) {
         let node = executor
             .create_node(&format!("test_action_discovery_{}", line!()))
             .unwrap();
@@ -324,20 +335,14 @@ mod tests {
             })
             .unwrap();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = Instant::now() + Duration::from_secs(10);
         while !client.server_is_available().unwrap() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the server is not available"
-            );
+            assert!(Instant::now() < deadline, "the server is not available");
             executor.spin(SpinOptions::new().timeout(Duration::from_millis(10)));
         }
     }
 
-    #[test]
-    fn test_action_success_streaming() {
-        let mut executor = Context::default().create_basic_executor();
-
+    fn test_action_success_streaming(mut executor: Executor) {
         let node = executor
             .create_node(&format!("test_action_success_{}", line!()))
             .unwrap();
@@ -356,7 +361,7 @@ mod tests {
 
         let request = client.request_goal(Fibonacci_Goal { order: 10 });
 
-        let promise = executor.commands().run(async move {
+        spin_until_done(&mut executor, async move {
             let mut goal_client_stream = request.await.unwrap().stream();
             let mut expected_feedback_len = 0;
             while let Some(event) = goal_client_stream.next().await {
@@ -387,23 +392,16 @@ mod tests {
             }
         });
 
-        executor.spin(SpinOptions::default().until_promise_resolved(promise));
-
         let request = client.request_goal(Fibonacci_Goal { order: 10 });
 
-        let promise = executor.commands().run(async move {
+        spin_until_done(&mut executor, async move {
             let (status, result) = request.await.unwrap().result.await;
             assert_eq!(status, GoalStatusCode::Succeeded);
             assert_eq!(result.sequence, order_10_sequence);
         });
-
-        executor.spin(SpinOptions::default().until_promise_resolved(promise));
     }
 
-    #[test]
-    fn test_action_cancel() {
-        let mut executor = Context::default().create_basic_executor();
-
+    fn test_action_cancel(mut executor: Executor) {
         let node = executor
             .create_node(&format!("test_action_cancel_{}", line!()))
             .unwrap();
@@ -420,21 +418,16 @@ mod tests {
 
         let request = client.request_goal(Fibonacci_Goal { order: 10 });
 
-        let promise = executor.commands().run(async move {
+        spin_until_done(&mut executor, async move {
             let goal_client = request.await.unwrap();
             let cancellation = goal_client.cancellation.cancel().await;
             assert!(cancellation.is_accepted());
             let (status, _) = goal_client.result.await;
             assert_eq!(status, GoalStatusCode::Cancelled);
         });
-
-        executor.spin(SpinOptions::default().until_promise_resolved(promise));
     }
 
-    #[test]
-    fn test_action_cancel_rejection() {
-        let mut executor = Context::default().create_basic_executor();
-
+    fn test_action_cancel_rejection(mut executor: Executor) {
         let node = executor
             .create_node(&format!("test_action_cancel_refusal_{}", line!()))
             .unwrap();
@@ -452,7 +445,7 @@ mod tests {
 
         let request = client.request_goal(Fibonacci_Goal { order: 10 });
 
-        let promise = executor.commands().run(async move {
+        spin_until_done(&mut executor, async move {
             let goal_client = request.await.unwrap();
 
             // The first three cancellation requests should be rejected
@@ -484,14 +477,9 @@ mod tests {
                 CancelResponseCode::GoalTerminated
             ));
         });
-
-        executor.spin(SpinOptions::default().until_promise_resolved(promise));
     }
 
-    #[test]
-    fn test_action_slow_cancel() {
-        let mut executor = Context::default().create_basic_executor();
-
+    fn test_action_slow_cancel(mut executor: Executor) {
         let node = executor
             .create_node(&format!("test_action_slow_cancel_{}", line!()))
             .unwrap();
@@ -515,7 +503,7 @@ mod tests {
 
         let request = client.request_goal(Fibonacci_Goal { order: 10 });
 
-        let promise = executor.commands().run(async move {
+        spin_until_done(&mut executor, async move {
             let goal_client = request.await.unwrap();
 
             // The first three cancellation requests should be rejected
@@ -543,8 +531,19 @@ mod tests {
             let (status, _) = goal_client.result.await;
             assert_eq!(status, GoalStatusCode::Succeeded);
         });
+    }
 
+    /// Spin until the future is done, and fail if it panics. An executor may only report that
+    /// by canceling the promise.
+    fn spin_until_done(executor: &mut Executor, future: impl Future<Output = ()> + Send + 'static) {
+        let (sender, done) = mpsc::channel();
+        let promise = executor.commands().run(async move {
+            future.await;
+            let _ = sender.send(());
+        });
         executor.spin(SpinOptions::default().until_promise_resolved(promise));
+
+        assert!(done.try_recv().is_ok(), "the future panicked");
     }
 
     async fn fibonacci_action(
@@ -685,9 +684,8 @@ mod tests {
     }
 
     /// The callback of a server can replace itself while it handles a goal.
-    #[test]
-    fn goal_callbacks_can_replace_themselves() {
-        use std::sync::{mpsc, OnceLock};
+    fn goal_callbacks_can_replace_themselves(mut executor: Executor) {
+        use std::sync::OnceLock;
 
         async fn execute(goal: RequestedGoal<Fibonacci>, sequence: Vec<i32>) -> TerminatedGoal {
             match goal.accept().begin() {
@@ -700,7 +698,6 @@ mod tests {
             }
         }
 
-        let mut executor = Context::default().create_basic_executor();
         let node = executor.create_node("replaced_goal_callback").unwrap();
         let this = Arc::new(OnceLock::<ActionServer<Fibonacci>>::new());
         let this_cb = Arc::clone(&this);
@@ -737,11 +734,7 @@ mod tests {
     }
 
     /// Clients never get feedback after the result, because the publisher rejects it.
-    #[test]
-    fn feedback_is_rejected_after_the_goal_ended() {
-        use std::sync::mpsc;
-
-        let mut executor = Context::default().create_basic_executor();
+    fn feedback_is_rejected_after_the_goal_ended(mut executor: Executor) {
         let node = executor.create_node("late_feedback").unwrap();
         let (sender, results) = mpsc::channel();
         let _server = node
