@@ -217,6 +217,7 @@ impl ExecutorShared {
     /// Whether the spin should stop now.
     fn check(&self, stop: &StopConditions, deadline: Option<Instant>) -> Option<StopReason> {
         if stop.promise_resolved
+            || *self.phase.borrow() == Phase::Shutdown
             || stop.halt_spinning.load(Ordering::Acquire)
             || self.failed.load(Ordering::Acquire)
             || !stop.context.ok()
@@ -265,9 +266,31 @@ impl ExecutorShared {
         self.closing.store(false, Ordering::SeqCst);
     }
 
+    /// Change the phase. A shutdown is final.
     fn set_phase(&self, new: Phase) {
-        self.phase
-            .send_if_modified(|phase| std::mem::replace(phase, new) != new);
+        self.phase.send_if_modified(|phase| {
+            let change = *phase != Phase::Shutdown && *phase != new;
+            if change {
+                *phase = new;
+            }
+
+            change
+        });
+    }
+
+    /// Make every pump finish, also the ones that are created from now on.
+    pub(super) fn shutdown(&self) {
+        let pumps: Vec<_> = {
+            let pumps = self.pumps.lock().unwrap();
+            self.set_phase(Phase::Shutdown);
+            pumps.pumps.values().filter_map(Weak::upgrade).collect()
+        };
+
+        for pump in pumps {
+            pump.wake_to_finish();
+        }
+
+        self.wake();
     }
 
     /// Wake the controller so that it checks its conditions.
@@ -305,10 +328,12 @@ impl ExecutorShared {
         self.pass_did_work.store(true, Ordering::Release);
     }
 
-    /// Start tracking a pump.
-    pub(super) fn add_pump(&self, pump: &Arc<PumpShared>) {
+    /// Start tracking a pump. Returns `false` if the executor is shut down.
+    pub(super) fn add_pump(&self, pump: &Arc<PumpShared>) -> bool {
         let mut pumps = self.pumps.lock().unwrap();
         pumps.pumps.insert(pump.id(), Arc::downgrade(pump));
+
+        *self.phase.borrow() != Phase::Shutdown
     }
 
     pub(super) fn remove_pump(&self, id: usize) {
@@ -433,6 +458,8 @@ pub(super) enum Phase {
     Running,
     /// Pumps that hold the ticket of this pass may run until they reach its marker.
     Pass(u64),
+    /// The executor is gone. This never changes again.
+    Shutdown,
 }
 
 /// All pumps of an executor.

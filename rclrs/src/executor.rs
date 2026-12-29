@@ -71,6 +71,9 @@ impl Executor {
     /// The async task will run until the [`SpinConditions`] stop the Executor
     /// from spinning. The output of the async task will be the restored Executor,
     /// which you can use to resume spinning after the task is finished.
+    ///
+    /// Dropping the future early, for example in a `select!`, drops the Executor too. To
+    /// keep it, call [`ExecutorCommands::halt_spinning`] and await the future instead.
     pub async fn spin_async(self, options: SpinOptions) -> (Self, Vec<RclrsError>) {
         let conditions = self.make_spin_conditions(options);
         let Self {

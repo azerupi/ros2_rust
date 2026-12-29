@@ -26,10 +26,14 @@ mod spin;
 mod tests;
 mod timer_scheduler;
 
-use std::sync::Arc;
+use std::{
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
+    sync::{mpsc, Arc},
+    time::Duration,
+};
 
 use futures::future::BoxFuture;
-use tokio::runtime::{Handle, Runtime};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 use pump::PumpShared;
 use spin::ExecutorShared;
@@ -37,8 +41,8 @@ pub(crate) use timer_scheduler::{Alarm, AlarmHandle};
 
 use super::Executor;
 use crate::{
-    Context, ExecutorChannel, ExecutorRuntime, ExecutorWorkerOptions, PayloadTask, RclrsError,
-    SpinConditions, Waitable, WeakActivityListener, WorkerChannel,
+    log_error, Context, ExecutorChannel, ExecutorRuntime, ExecutorWorkerOptions, PayloadTask,
+    RclrsError, SpinConditions, Waitable, WeakActivityListener, WorkerChannel,
 };
 
 /// This trait allows [`Context`] to create an executor that is based on Tokio.
@@ -46,17 +50,33 @@ pub trait CreateTokioExecutor {
     /// Create an event-driven executor that runs callbacks in parallel, on a Tokio runtime
     /// with one thread for each CPU core.
     fn create_tokio_executor(&self) -> Executor;
+
+    /// Like [`create_tokio_executor`][Self::create_tokio_executor], but on a runtime that
+    /// already exists, so that callbacks share its threads with the rest of a program that
+    /// uses Tokio. Inside of `#[tokio::main]` the handle is [`Handle::current`].
+    ///
+    /// - Timers have to be enabled for this runtime, with `enable_time` or `enable_all`.
+    /// - [`Executor::spin`] returns an error in async code, because Tokio does not allow to
+    ///   block there. Use [`Executor::spin_async`], or `tokio::task::spawn_blocking`.
+    /// - A current-thread runtime only runs while a thread is blocked on it, which
+    ///   [`Executor::spin`] cannot do from the outside. Use [`Executor::spin_async`] there.
+    ///   Callbacks must not block on such a runtime, since they share its only thread.
+    fn create_tokio_executor_with_handle(&self, handle: Handle) -> Executor;
 }
 
 impl CreateTokioExecutor for Context {
     fn create_tokio_executor(&self) -> Executor {
         self.create_executor(TokioExecutorRuntime::new())
     }
+
+    fn create_tokio_executor_with_handle(&self, handle: Handle) -> Executor {
+        self.create_executor(TokioExecutorRuntime::with_handle(handle))
+    }
 }
 
 /// The runtime of the Tokio executor. Create one with [`CreateTokioExecutor`].
 pub struct TokioExecutorRuntime {
-    /// `None` only during the drop.
+    /// `None` if the runtime belongs to somebody else.
     runtime: Option<Runtime>,
     shared: Arc<ExecutorShared>,
 }
@@ -77,6 +97,37 @@ impl TokioExecutorRuntime {
             runtime: Some(runtime),
         }
     }
+
+    fn with_handle(handle: Handle) -> Self {
+        Self {
+            shared: ExecutorShared::new(handle),
+            runtime: None,
+        }
+    }
+
+    /// Whether Tokio allows the current thread to block on a future.
+    fn can_block(&self) -> bool {
+        if Handle::try_current().is_err() {
+            return true;
+        }
+
+        // A current runtime alone does not rule it out. There also is one in
+        // `spawn_blocking`, for example. Tokio has no way to ask, it only panics, so
+        // without unwinding there is no way to find out.
+        let block = AssertUnwindSafe(|| self.shared.handle().block_on(async {}));
+
+        cfg!(panic = "unwind") && catch_unwind(block).is_ok()
+    }
+
+    /// Whether anything runs the tasks of the runtime. This waits until `limit` for it.
+    fn is_driven(&self, limit: Duration) -> bool {
+        let (sender, receiver) = mpsc::channel();
+        self.shared.handle().spawn(async move {
+            let _ = sender.send(());
+        });
+
+        receiver.recv_timeout(limit).is_ok()
+    }
 }
 
 impl ExecutorRuntime for TokioExecutorRuntime {
@@ -87,6 +138,21 @@ impl ExecutorRuntime for TokioExecutorRuntime {
     }
 
     fn spin(&mut self, conditions: SpinConditions) -> Vec<RclrsError> {
+        if !self.can_block() {
+            return vec![RclrsError::BlockingSpinInAsyncContext];
+        }
+
+        let flavor = self.shared.handle().runtime_flavor();
+        let needs_other_thread = self.runtime.is_none() && flavor == RuntimeFlavor::CurrentThread;
+        if needs_other_thread && !self.is_driven(Duration::from_secs(1)) {
+            log_error!(
+                "rclrs.executor.tokio_executor",
+                "This executor uses a current-thread runtime that is not running, and spin \
+                cannot run it. No callback will run and no timeout will fire until another \
+                thread blocks on that runtime. Use `spin_async` inside its `block_on` instead.",
+            );
+        }
+
         let spin = Arc::clone(&self.shared).spin(conditions);
 
         self.shared.handle().block_on(spin).into_errors()
@@ -101,7 +167,11 @@ impl ExecutorRuntime for TokioExecutorRuntime {
             // This future may run on another runtime, or on none.
             let errors = match self.shared.handle().spawn(spin).await {
                 Ok(outcome) => outcome.into_errors(),
-                Err(err) => std::panic::resume_unwind(err.into_panic()),
+                Err(err) => match err.try_into_panic() {
+                    Ok(panic) => resume_unwind(panic),
+                    // Somebody shut down the runtime.
+                    Err(_) => Vec::new(),
+                },
             };
 
             (self as Box<dyn ExecutorRuntime>, errors)
@@ -111,9 +181,9 @@ impl ExecutorRuntime for TokioExecutorRuntime {
 
 impl Drop for TokioExecutorRuntime {
     fn drop(&mut self) {
+        self.shared.shutdown();
         self.shared.timers.shutdown();
 
-        // This also drops the pumps, because they are tasks of the runtime.
         if let Some(runtime) = self.runtime.take() {
             if Handle::try_current().is_ok() {
                 // Tokio does not allow to wait for a runtime in an async context.
