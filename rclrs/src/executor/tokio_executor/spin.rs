@@ -1,0 +1,300 @@
+//! What all pumps of one executor share: whether they may run callbacks right now,
+//! how many are inside one, and what went wrong while they did.
+//!
+//! A pump counts itself as active *before* it reads the [`Phase`], and the
+//! controller changes the phase *before* it reads the count. The phase is behind a
+//! lock, so one of them always sees the other. That is what guarantees that no
+//! callback runs once a spin has returned.
+
+use std::{
+    any::Any,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
+};
+
+use tokio::{
+    runtime::Handle,
+    sync::{watch, Notify},
+};
+
+use crate::{log_error, Context, Promise, RclReturnCode, RclrsError, SpinConditions};
+
+/// How often a spin checks for changes that nothing announces, which is only the
+/// shutdown of the ROS context.
+const CONTEXT_POLL: Duration = Duration::from_millis(100);
+
+/// The payload of a caught panic.
+pub(super) type Panic = Box<dyn Any + Send>;
+
+/// State shared by the executor, its channels and all of its pumps.
+pub(super) struct ExecutorShared {
+    /// Where the pumps run.
+    handle: Handle,
+
+    phase: watch::Sender<Phase>,
+
+    /// How many pumps are running user code right now.
+    active: AtomicUsize,
+
+    /// Set while the controller waits for `active` to reach zero.
+    closing: AtomicBool,
+
+    /// Wakes the controller of the current spin. There is at most one, and it
+    /// checks all of its conditions on every wake, so a surplus wake is harmless.
+    wake: Notify,
+
+    /// Set while a spin that should end after some work has not seen any.
+    is_waiting_for_work: AtomicBool,
+
+    outcome: Mutex<Outcome>,
+
+    /// Set together with an entry in `outcome`, and ends the spin.
+    failed: AtomicBool,
+}
+
+impl ExecutorShared {
+    pub(super) fn new(handle: Handle) -> Arc<Self> {
+        let (phase, _) = watch::channel(Phase::Paused);
+
+        Arc::new(Self {
+            handle,
+            phase,
+            active: AtomicUsize::new(0),
+            closing: AtomicBool::new(false),
+            wake: Notify::new(),
+            is_waiting_for_work: AtomicBool::new(false),
+            outcome: Mutex::default(),
+            failed: AtomicBool::new(false),
+        })
+    }
+
+    /// Run the executor until the conditions say to stop, and wait until no callback
+    /// is running anymore.
+    pub(super) async fn spin(self: Arc<Self>, conditions: SpinConditions) -> Outcome {
+        let mut stop = StopConditions::new(conditions);
+
+        self.is_waiting_for_work
+            .store(stop.only_next_available_work, Ordering::Release);
+        self.set_phase(Phase::Running);
+        let reason = self.wait_until_stopped(&mut stop).await;
+        self.quiesce().await;
+
+        let mut outcome = self.take_outcome();
+        if reason == StopReason::Timeout {
+            outcome.errors.push(RclrsError::RclError {
+                code: RclReturnCode::Timeout,
+                msg: None,
+            });
+        }
+
+        outcome
+    }
+
+    async fn wait_until_stopped(&self, stop: &mut StopConditions) -> StopReason {
+        loop {
+            if let Some(reason) = self.check(stop) {
+                return reason;
+            }
+
+            self.next_change(stop).await;
+        }
+    }
+
+    /// Whether the spin should stop now.
+    fn check(&self, stop: &StopConditions) -> Option<StopReason> {
+        let is_work_done =
+            stop.only_next_available_work && !self.is_waiting_for_work.load(Ordering::Acquire);
+        if is_work_done
+            || stop.promise_resolved
+            || stop.halt_spinning.load(Ordering::Acquire)
+            || self.failed.load(Ordering::Acquire)
+            || !stop.context.ok()
+        {
+            return Some(StopReason::Finished);
+        }
+
+        stop.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+            .then_some(StopReason::Timeout)
+    }
+
+    /// Wait for anything that could change the result of [`check`][Self::check].
+    async fn next_change(&self, stop: &mut StopConditions) {
+        let mut wait = CONTEXT_POLL;
+        if let Some(deadline) = stop.deadline {
+            wait = wait.min(deadline.saturating_duration_since(Instant::now()));
+        }
+
+        let promise = async {
+            match &mut stop.promise {
+                Some(promise) => {
+                    let _ = promise.await;
+                }
+                None => std::future::pending().await,
+            }
+        };
+
+        tokio::select! {
+            _ = promise => {
+                stop.promise = None;
+                stop.promise_resolved = true;
+            }
+            _ = self.wake.notified() => {}
+            _ = tokio::time::sleep(wait) => {}
+        }
+    }
+
+    /// Stop the pumps and wait until none of them is inside a callback.
+    async fn quiesce(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        self.set_phase(Phase::Paused);
+        while self.active.load(Ordering::SeqCst) > 0 {
+            self.wake.notified().await;
+        }
+        self.closing.store(false, Ordering::SeqCst);
+    }
+
+    fn set_phase(&self, new: Phase) {
+        self.phase
+            .send_if_modified(|phase| std::mem::replace(phase, new) != new);
+    }
+
+    /// Wake the controller so that it checks its conditions.
+    pub(super) fn wake(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(super) fn subscribe(&self) -> watch::Receiver<Phase> {
+        self.phase.subscribe()
+    }
+
+    pub(super) fn handle(&self) -> &Handle {
+        &self.handle
+    }
+
+    /// Count the caller as running user code until [`leave`][Self::leave].
+    pub(super) fn enter(&self) {
+        self.active.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn leave(&self) {
+        let before = self.active.fetch_sub(1, Ordering::SeqCst);
+        if before == 1 && self.closing.load(Ordering::SeqCst) {
+            self.wake();
+        }
+    }
+
+    /// Called by a pump that ran something.
+    pub(super) fn mark_work(&self) {
+        if self.is_waiting_for_work.load(Ordering::Relaxed) {
+            self.is_waiting_for_work.store(false, Ordering::Release);
+            self.wake();
+        }
+    }
+
+    /// Report a panic of a callback. The first one of a spin continues on the thread
+    /// that called spin, once no other callback is running.
+    pub(super) fn report_panic(&self, panic: Panic) {
+        let is_first = {
+            let mut outcome = self.outcome.lock().unwrap();
+            let is_first = outcome.panic.is_none();
+            if is_first {
+                outcome.panic = Some(panic);
+            }
+
+            is_first
+        };
+
+        if !is_first {
+            log_error!(
+                "rclrs.executor.tokio_executor",
+                "Another callback panicked before the spin could stop. Only the first \
+                panic is passed on to the caller of spin.",
+            );
+        }
+
+        self.fail();
+    }
+
+    fn fail(&self) {
+        self.failed.store(true, Ordering::Release);
+
+        // Close the gate from here, so that nothing else starts until the controller
+        // gets to run.
+        self.set_phase(Phase::Paused);
+        self.wake();
+    }
+
+    fn take_outcome(&self) -> Outcome {
+        let mut outcome = self.outcome.lock().unwrap();
+        self.failed.store(false, Ordering::Release);
+
+        std::mem::take(&mut *outcome)
+    }
+}
+
+/// What the pumps are allowed to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Phase {
+    /// Nothing may run.
+    Paused,
+    /// Everything may run.
+    Running,
+}
+
+/// What a spin leaves behind.
+#[derive(Default)]
+pub(super) struct Outcome {
+    errors: Vec<RclrsError>,
+    panic: Option<Panic>,
+}
+
+impl Outcome {
+    /// Return the errors, or continue the panic of a callback.
+    pub(super) fn into_errors(self) -> Vec<RclrsError> {
+        if let Some(panic) = self.panic {
+            std::panic::resume_unwind(panic);
+        }
+
+        self.errors
+    }
+}
+
+/// When a spin has to end.
+struct StopConditions {
+    halt_spinning: Arc<AtomicBool>,
+    context: Context,
+    deadline: Option<Instant>,
+    /// Polled only by this spin, so a promise that never resolves leaves nothing
+    /// behind and one that resolves late cannot stop a later spin.
+    promise: Option<Promise<()>>,
+    promise_resolved: bool,
+    only_next_available_work: bool,
+}
+
+impl StopConditions {
+    fn new(conditions: SpinConditions) -> Self {
+        let options = conditions.options;
+
+        Self {
+            halt_spinning: conditions.halt_spinning,
+            context: conditions.context,
+            // A timeout that is too large to represent is no timeout.
+            deadline: options
+                .timeout
+                .and_then(|timeout| Instant::now().checked_add(timeout)),
+            promise: options.until_promise_resolved,
+            promise_resolved: false,
+            only_next_available_work: options.only_next_available_work,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopReason {
+    Finished,
+    Timeout,
+}

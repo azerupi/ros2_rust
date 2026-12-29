@@ -47,6 +47,11 @@ impl Waitable {
         self.in_use.load(Ordering::Relaxed)
     }
 
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) fn kind(&self) -> RclPrimitiveKind {
+        self.primitive.kind()
+    }
+
     pub(super) fn is_ready(&self, wait_set: &rcl_wait_set_t) -> Option<ReadyKind> {
         match self.primitive.kind() {
             RclPrimitiveKind::Subscription => {

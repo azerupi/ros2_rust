@@ -39,6 +39,21 @@ where
     true
 }
 
+/// A context with a domain that most likely no other test uses at the same time.
+#[cfg(feature = "tokio-executor")]
+pub(crate) fn isolated_context() -> crate::Context {
+    use crate::{Context, InitOptions};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+    // 0 is the default domain, and not every number above 101 works.
+    let domain_id = 1 + NEXT.fetch_add(1, Ordering::Relaxed) % 100;
+    let options = InitOptions::default().with_domain_id(Some(domain_id));
+
+    Context::new([], options).unwrap()
+}
+
 /// An executor that never runs anything. It hands its waitables to the test instead.
 #[derive(Clone)]
 pub(crate) struct WaitableCollector {
