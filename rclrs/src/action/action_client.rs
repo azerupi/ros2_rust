@@ -1,9 +1,10 @@
 use super::empty_goal_status_array;
 use crate::{
-    log_warn, rcl_bindings::*, CancelResponse, CancelResponseCode, DropGuard, GoalStatus,
-    GoalStatusCode, GoalUuid, MultiCancelResponse, Node, NodeHandle, Promise, QoSProfile,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone,
-    ToResult, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    log_warn, rcl_bindings::*, ActionClientReady, CancelResponse, CancelResponseCode, DropGuard,
+    Execution, GoalStatus, GoalStatusCode, GoalUuid, MultiCancelResponse, Node, NodeHandle,
+    OnReadyHandle, OnReadyRegistration, Promise, QoSProfile, RclPrimitive, RclPrimitiveHandle,
+    RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone, ToResult, Waitable,
+    WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use ros_env::{action_msgs::srv::CancelGoal_Response, builtin_interfaces::msg::Time};
 use rosidl_runtime_rs::{
@@ -414,9 +415,9 @@ enum CancelResponseSender {
 }
 
 impl<A: Action> ActionClientGoalBoard<A> {
-    fn execute_feedback(&self) -> Result<(), RclrsError> {
+    fn execute_feedback(&self) -> Result<Execution, RclrsError> {
         let Some(feedback_rmw) = self.handle.take_feedback::<A>().take_failed_as_none()? else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let (goal_uuid, feedback) = A::split_feedback_message(feedback_rmw);
@@ -437,12 +438,12 @@ impl<A: Action> ActionClientGoalBoard<A> {
             }
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_status(&self) -> Result<(), RclrsError> {
+    fn execute_status(&self) -> Result<Execution, RclrsError> {
         let Some(goal_statuses) = self.handle.take_status().take_failed_as_none()? else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let all_status_senders = self.status_senders.lock().unwrap();
@@ -472,14 +473,14 @@ impl<A: Action> ActionClientGoalBoard<A> {
             }
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_goal_response(&self) -> Result<(), RclrsError> {
+    fn execute_goal_response(&self) -> Result<Execution, RclrsError> {
         let Some(client) = self.client.lock().unwrap().upgrade() else {
             // The action client has already expired which means the user is not
             // waiting for this response any longer. We can just discard it.
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let Some((response_rmw, header)) = self
@@ -487,7 +488,7 @@ impl<A: Action> ActionClientGoalBoard<A> {
             .take_goal_response::<A>()
             .take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let accepted = A::get_goal_response_accepted(&response_rmw);
@@ -500,7 +501,7 @@ impl<A: Action> ActionClientGoalBoard<A> {
             .remove(&header.sequence_number)
         else {
             // This suggests that the RequestedGoalClient was dropped before the result arrived.
-            return Ok(());
+            return Ok(Execution::Ran);
         };
 
         if accepted {
@@ -543,20 +544,20 @@ impl<A: Action> ActionClientGoalBoard<A> {
             let _ = pending.sender.send(None);
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_cancel_response(&self) -> Result<(), RclrsError> {
+    fn execute_cancel_response(&self) -> Result<Execution, RclrsError> {
         let Some((result, header)) = self.handle.take_cancel_response().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let seq = header.sequence_number;
         let Some(sender) = self.cancel_response_senders.lock().unwrap().remove(&seq) else {
             // If the sender doesn't exist, most likely it means the CancelResponseClient
             // has been dropped.
-            return Ok(());
+            return Ok(Execution::Ran);
         };
 
         let code: CancelResponseCode = result.return_code.into();
@@ -584,16 +585,16 @@ impl<A: Action> ActionClientGoalBoard<A> {
             }
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_result_response(&self) -> Result<(), RclrsError> {
+    fn execute_result_response(&self) -> Result<Execution, RclrsError> {
         let Some((result_rmw, header)) = self
             .handle
             .take_result_response::<A>()
             .take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let (status, result) = A::split_result_response(result_rmw);
@@ -603,12 +604,13 @@ impl<A: Action> ActionClientGoalBoard<A> {
         let Some(sender) = self.result_senders.lock().unwrap().remove(&seq) else {
             // If the sender doesn't exist, most likely it means the ResultClient
             // has been dropped.
-            return Ok(());
+            return Ok(Execution::Ran);
         };
 
         let result = Message::from_rmw_message(result);
         let _ = sender.send((status_code, result));
-        Ok(())
+
+        Ok(Execution::Ran)
     }
 
     fn request_goal(
@@ -892,12 +894,97 @@ impl<A: Action> RclPrimitive for ActionClientExecutable<A> {
         Ok(())
     }
 
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        // Only a single part has a single outcome.
+        match ready.for_action_client()? {
+            ActionClientReady::FEEDBACK => self.board.execute_feedback(),
+            ActionClientReady::STATUS => self.board.execute_status(),
+            ActionClientReady::GOAL_RESPONSE => self.board.execute_goal_response(),
+            ActionClientReady::CANCEL_RESPONSE => self.board.execute_cancel_response(),
+            ActionClientReady::RESULT_RESPONSE => self.board.execute_result_response(),
+            _ => {
+                // SAFETY: The caller upholds the requirements, which are the same.
+                unsafe { self.execute(ready, payload) }?;
+
+                Ok(Execution::Unknown)
+            }
+        }
+    }
+
     fn kind(&self) -> RclPrimitiveKind {
         RclPrimitiveKind::ActionClient
     }
 
     fn handle(&self) -> crate::RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::ActionClient(self.board.handle.lock())
+    }
+
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let on_ready = Arc::new(on_ready);
+        let register = |set_callback, ready| -> Result<Box<dyn OnReadyHandle>, RclrsError> {
+            let handle = Arc::clone(&self.board.handle);
+            let on_ready = Arc::clone(&on_ready);
+            let on_ready = move |n| on_ready(ReadyKind::ActionClient(ready), n);
+
+            Ok(Box::new(OnReadyRegistration::new(
+                handle,
+                set_callback,
+                on_ready,
+            )?))
+        };
+
+        Ok(Some(Box::new(vec![
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_client_set_feedback_subscription_callback(
+                        &*handle.lock(),
+                        callback,
+                        data,
+                    )
+                },
+                ActionClientReady::FEEDBACK,
+            )?,
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_client_set_status_subscription_callback(
+                        &*handle.lock(),
+                        callback,
+                        data,
+                    )
+                },
+                ActionClientReady::STATUS,
+            )?,
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_client_set_goal_client_callback(&*handle.lock(), callback, data)
+                },
+                ActionClientReady::GOAL_RESPONSE,
+            )?,
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_client_set_cancel_client_callback(&*handle.lock(), callback, data)
+                },
+                ActionClientReady::CANCEL_RESPONSE,
+            )?,
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_client_set_result_client_callback(&*handle.lock(), callback, data)
+                },
+                ActionClientReady::RESULT_RESPONSE,
+            )?,
+        ])))
     }
 }
 

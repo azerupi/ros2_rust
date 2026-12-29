@@ -18,6 +18,9 @@ use crate::{log_fatal, rcl_bindings::*, RclReturnCode, RclrsError, ToResult};
 /// [1]: crate::RclPrimitive::register_on_ready
 pub trait OnReadyHandle: Send + Sync {}
 
+/// For primitives that have several callback slots.
+impl OnReadyHandle for Vec<Box<dyn OnReadyHandle>> {}
+
 /// Keeps a callback registered in one of the callback slots of an entity.
 ///
 /// rcl stores only one callback for each slot, so a slot must not be registered again

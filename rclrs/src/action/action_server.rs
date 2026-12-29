@@ -1,9 +1,10 @@
 use super::empty_goal_status_array;
 use crate::{
     action::GoalUuid, error::ToResult, rcl_bindings::*, time::duration_to_nanoseconds,
-    ActionGoalReceiver, CallbackSlot, CancelResponseCode, Clock, DropGuard, GoalStatusCode, Node,
-    NodeHandle, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError,
-    ReadyKind, TakeFailedAsNone, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    ActionGoalReceiver, ActionServerReady, CallbackSlot, CancelResponseCode, Clock, DropGuard,
+    Execution, GoalStatusCode, Node, NodeHandle, OnReadyHandle, OnReadyRegistration, QoSProfile,
+    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone,
+    Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use futures::future::BoxFuture;
 use ros_env::action_msgs::srv::CancelGoal_Response;
@@ -405,11 +406,11 @@ impl<A: Action> ActionServerGoalBoard<A> {
         self.dispatch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn execute_goal_request(self: &Arc<Self>) -> Result<(), RclrsError> {
+    fn execute_goal_request(self: &Arc<Self>) -> Result<Execution, RclrsError> {
         let Some((request, goal_request_id)) =
             self.handle.take_goal_request().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let (uuid, request) = <A as Action>::split_goal_request(request);
@@ -429,30 +430,27 @@ impl<A: Action> ActionServerGoalBoard<A> {
                 // SendErrors from here.
                 let _ = sender.send(requested_goal);
 
-                return Ok(());
+                return Ok(Execution::Ran);
             }
         };
 
         // Release the dispatch before this, because the callback can replace itself. The slot is
         // only empty while the callback runs, and a server handles one request at a time.
-        if let Some(mut callback) = callback.take() {
-            let f = callback(requested_goal);
-            self.node
-                .commands()
-                .async_worker_commands()
-                .run_async(async move {
-                    let _ = f.await;
-                });
-        }
+        let Some(mut callback) = callback.take() else {
+            return Ok(Execution::Ran);
+        };
+        let goal = callback(requested_goal);
 
-        Ok(())
+        Ok(Execution::Pending(Box::pin(async move {
+            let _ = goal.await;
+        })))
     }
 
-    fn execute_cancel_request(&self) -> Result<(), RclrsError> {
+    fn execute_cancel_request(&self) -> Result<Execution, RclrsError> {
         let Some((request, mut request_id)) =
             self.handle.take_cancel_request().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let response_rmw = {
@@ -525,14 +523,16 @@ impl<A: Action> ActionServerGoalBoard<A> {
                     response.return_code = response_code as i8;
                     let mut response_rmw =
                         CancelGoal_Response::into_rmw_message(Cow::Owned(response)).into_owned();
-                    return unsafe {
+                    unsafe {
                         rcl_action_send_cancel_response(
                             &*self.handle.lock(),
                             &mut request_id,
                             &mut response_rmw as *mut _ as *mut _,
                         )
                         .ok()
-                    };
+                    }?;
+
+                    return Ok(Execution::Ran);
                 }
 
                 // We don't have a special case, so continue along with the
@@ -564,14 +564,14 @@ impl<A: Action> ActionServerGoalBoard<A> {
             }
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_result_request(&self) -> Result<(), RclrsError> {
+    fn execute_result_request(&self) -> Result<Execution, RclrsError> {
         let Some((request, mut request_id)) =
             self.handle.take_result_request().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let uuid = GoalUuid(*<A as Action>::get_result_request_uuid(&request));
@@ -598,7 +598,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
             .ok()?;
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
     fn execute_goal_expired(&self) -> Result<(), RclrsError> {
@@ -656,7 +656,10 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
         let ready = ready.for_action_server()?;
 
         if ready.goal_request {
-            self.board.execute_goal_request()?;
+            if let Execution::Pending(goal) = self.board.execute_goal_request()? {
+                let commands = self.board.node.commands();
+                commands.async_worker_commands().run_async(goal);
+            }
         }
 
         if ready.cancel_request {
@@ -674,12 +677,73 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
         Ok(())
     }
 
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        // Only a single part has a single outcome.
+        match ready.for_action_server()? {
+            ActionServerReady::GOAL_REQUEST => self.board.execute_goal_request(),
+            ActionServerReady::CANCEL_REQUEST => self.board.execute_cancel_request(),
+            ActionServerReady::RESULT_REQUEST => self.board.execute_result_request(),
+            _ => {
+                // SAFETY: The caller upholds the requirements, which are the same.
+                unsafe { self.execute(ready, payload) }?;
+
+                Ok(Execution::Unknown)
+            }
+        }
+    }
+
     fn kind(&self) -> crate::RclPrimitiveKind {
         RclPrimitiveKind::ActionServer
     }
 
     fn handle(&self) -> RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::ActionServer(self.board.handle.lock())
+    }
+
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let on_ready = Arc::new(on_ready);
+        let register = |set_callback, ready| -> Result<Box<dyn OnReadyHandle>, RclrsError> {
+            let handle = Arc::clone(&self.board.handle);
+            let on_ready = Arc::clone(&on_ready);
+            let on_ready = move |n| on_ready(ReadyKind::ActionServer(ready), n);
+
+            Ok(Box::new(OnReadyRegistration::new(
+                handle,
+                set_callback,
+                on_ready,
+            )?))
+        };
+
+        Ok(Some(Box::new(vec![
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_server_set_goal_service_callback(&*handle.lock(), callback, data)
+                },
+                ActionServerReady::GOAL_REQUEST,
+            )?,
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_server_set_cancel_service_callback(&*handle.lock(), callback, data)
+                },
+                ActionServerReady::CANCEL_REQUEST,
+            )?,
+            register(
+                // SAFETY: The caller provides a valid callback, and the handle is valid.
+                |handle, callback, data| unsafe {
+                    rcl_action_server_set_result_service_callback(&*handle.lock(), callback, data)
+                },
+                ActionServerReady::RESULT_REQUEST,
+            )?,
+        ])))
     }
 }
 
