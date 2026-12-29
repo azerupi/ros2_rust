@@ -1,7 +1,9 @@
 use std::{
     ops::{Deref, DerefMut},
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
+
+use futures::future::BoxFuture;
 
 /// Holds the user callback of an entity.
 ///
@@ -15,12 +17,15 @@ use std::{
 pub(crate) struct CallbackSlot<C> {
     /// `None` only while the callback is running.
     callback: Mutex<Option<C>>,
+    /// Held by a task while it runs the callback, see [`Self::run_in_turn`].
+    turn: futures::lock::Mutex<()>,
 }
 
 impl<C> CallbackSlot<C> {
     pub(crate) fn new(callback: C) -> Self {
         Self {
             callback: Mutex::new(Some(callback)),
+            turn: futures::lock::Mutex::new(()),
         }
     }
 
@@ -38,6 +43,25 @@ impl<C> CallbackSlot<C> {
             slot: self,
             callback: Some(callback),
         })
+    }
+
+    /// Run the callback for an item that was already taken from the middleware. This
+    /// waits for its turn if the callback is still running for an earlier item.
+    ///
+    /// If the callback is async, `run` returns its future. That runs outside of the turn,
+    /// so the callback can already start for the next item.
+    pub(crate) async fn run_in_turn(
+        self: Arc<Self>,
+        run: impl FnOnce(&mut C) -> Option<BoxFuture<'static, ()>>,
+    ) {
+        let future = {
+            let _turn = self.turn.lock().await;
+            self.take().and_then(|mut callback| run(&mut callback))
+        };
+
+        if let Some(future) = future {
+            future.await;
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Option<C>> {
@@ -83,7 +107,12 @@ impl<C> Drop for RunningCallback<'_, C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use futures::{executor::block_on, FutureExt};
+    use std::{
+        panic::{catch_unwind, AssertUnwindSafe},
+        sync::mpsc::channel,
+        thread,
+    };
 
     #[test]
     fn callback_can_be_replaced_while_running() {
@@ -93,6 +122,36 @@ mod tests {
         assert_eq!(slot.set(5), None);
         drop(running);
         assert_eq!(*slot.take().unwrap(), 5);
+    }
+
+    /// Two tasks may run at the same time on a runtime with several threads.
+    #[test]
+    fn items_wait_for_their_turn() {
+        let slot = Arc::new(CallbackSlot::new(Vec::new()));
+        let (started, has_started) = channel();
+        let (finish, may_finish) = channel::<()>();
+
+        let first = Arc::clone(&slot).run_in_turn(move |items| {
+            started.send(()).unwrap();
+            may_finish.recv().unwrap();
+            items.push(1);
+
+            None
+        });
+        let first = thread::spawn(|| block_on(first));
+        has_started.recv().unwrap();
+
+        let mut second = Box::pin(Arc::clone(&slot).run_in_turn(|items| {
+            items.push(2);
+
+            None
+        }));
+        assert!((&mut second).now_or_never().is_none());
+
+        finish.send(()).unwrap();
+        block_on(second);
+        first.join().unwrap();
+        assert_eq!(*slot.take().unwrap(), [1, 2]);
     }
 
     #[test]
