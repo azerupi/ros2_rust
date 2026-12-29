@@ -368,3 +368,114 @@ fn panics_of_callbacks_continue_out_of_spin() {
         assert_eq!(catch_spin(&mut executor).as_deref(), Some("async"));
     }
 }
+
+/// A callback can drop its own subscription. It never runs again, and what it captured
+/// is dropped once it returns.
+#[test]
+fn subscription_can_be_dropped_by_its_own_callback() {
+    let mut executor = isolated_context().create_tokio_executor();
+    let node = node(&executor, "drop_self");
+    let slot: Arc<Mutex<Option<Subscription<Empty>>>> = Default::default();
+    let captured = Arc::new(AtomicUsize::new(0));
+
+    let (slot_cb, captured_cb) = (Arc::clone(&slot), Arc::clone(&captured));
+    let subscription = node
+        .create_subscription("drop_self", move |_: Empty| {
+            slot_cb.lock().unwrap().take();
+            captured_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    *slot.lock().unwrap() = Some(subscription);
+
+    let publisher = node.create_publisher("drop_self").unwrap();
+    for _ in 0..5 {
+        publisher.publish(Empty::default()).unwrap();
+    }
+
+    spin_until(&mut executor, || Arc::strong_count(&captured) == 1);
+    assert_eq!(captured.load(Ordering::SeqCst), 1);
+}
+
+/// Dropping entities and workers cleans them up without the help of a spin, also if they
+/// have received something.
+#[test]
+fn dropped_entities_are_cleaned_up_without_spinning() {
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let metrics = runtime.handle().metrics();
+    let executor = isolated_context().create_executor(TokioExecutorRuntime::with_runtime(runtime));
+    let node = node(&executor, "drop_idle");
+    let publisher = node.create_publisher("drop_idle").unwrap();
+    let tasks_before = metrics.num_alive_tasks();
+    let payload = Arc::new(());
+
+    for _ in 0..10 {
+        let worker = node.create_worker(Arc::clone(&payload));
+        let captured = Arc::new(());
+        let clone = Arc::clone(&captured);
+        let subscription = worker.create_subscription("drop_idle", move |_: Empty| {
+            let _ = &clone;
+        });
+        publisher.publish(Empty::default()).unwrap();
+        // Give the pump time to find out that it may not run.
+        thread::sleep(Duration::from_millis(1));
+
+        drop(subscription);
+        assert_eq!(Arc::strong_count(&captured), 1);
+        drop(worker);
+    }
+
+    let deadline = Instant::now() + LIMIT;
+    while metrics.num_alive_tasks() > tasks_before || Arc::strong_count(&payload) > 1 {
+        assert!(Instant::now() < deadline, "pumps are still there");
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// Entities come and go on other threads while they receive messages. They can also outlive
+/// their executor, and creating more of them is harmless.
+#[test]
+fn entities_can_come_and_go_at_any_time() {
+    let mut executor = executor_with_threads(4);
+    let node = node(&executor, "churn");
+    let publisher = node.create_publisher("churn").unwrap();
+    let is_done = AtomicBool::new(false);
+    let create = || {
+        let worker = node.create_worker(0_usize);
+        let of_worker = worker.create_subscription("churn", |n: &mut usize, _: Empty| *n += 1);
+
+        (
+            of_worker.unwrap(),
+            node.create_subscription("churn", |_: Empty| {}).unwrap(),
+        )
+    };
+
+    let survivors = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_done.load(Ordering::Relaxed) {
+                publisher.publish(Empty::default()).unwrap();
+
+                // Without a pause this thread starves the ones that drop subscriptions,
+                // since they need the same mutex of Fast DDS.
+                thread::sleep(Duration::from_micros(20));
+            }
+        });
+        let churn = || {
+            for _ in 0..100 {
+                let _entities = create();
+                thread::sleep(Duration::from_micros(200));
+            }
+
+            create()
+        };
+        let threads = [scope.spawn(churn), scope.spawn(churn), scope.spawn(churn)];
+        spin_until(&mut executor, || threads.iter().all(|t| t.is_finished()));
+        drop(executor);
+        is_done.store(true, Ordering::Relaxed);
+
+        threads.map(|thread| thread.join().unwrap())
+    });
+
+    let late = create();
+    publisher.publish(Empty::default()).unwrap();
+    drop((survivors, late));
+}
