@@ -341,7 +341,7 @@ impl ParameterService {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use crate::{test_helpers::test_on_all_executors, *};
     use ros_env::rcl_interfaces::{
         msg::rmw::{Parameter as RmwParameter, ParameterType, ParameterValue as RmwParameterValue},
         srv::rmw::*,
@@ -363,6 +363,17 @@ mod tests {
         time::Duration,
     };
 
+    test_on_all_executors!(
+        test_parameter_services_names_and_types,
+        test_list_parameters_service,
+        test_get_set_parameters_service,
+        test_describe_get_types_parameters_service,
+        test_set_parameters_service_triggers_on_change,
+        test_set_parameters_service_respects_validate,
+        test_set_parameters_atomically_respects_validate,
+        test_set_parameters_atomically_triggers_on_change_when_all_succeed,
+    );
+
     struct TestNode {
         node: Node,
         bool_param: MandatoryParameter<bool>,
@@ -371,8 +382,7 @@ mod tests {
         dynamic_param: MandatoryParameter<ParameterValue>,
     }
 
-    fn construct_test_nodes(ns: &str) -> (Executor, TestNode, Node) {
-        let executor = Context::default().create_basic_executor();
+    fn construct_test_nodes(executor: &Executor, ns: &str) -> (TestNode, Node) {
         let node = executor
             .create_node(NodeOptions::new("node").namespace(ns))
             .unwrap();
@@ -410,7 +420,6 @@ mod tests {
             .unwrap();
 
         (
-            executor,
             TestNode {
                 node,
                 bool_param,
@@ -422,9 +431,8 @@ mod tests {
         )
     }
 
-    #[test]
-    fn test_parameter_services_names_and_types() -> Result<(), RclrsError> {
-        let (mut executor, test, _client) = construct_test_nodes("names_types");
+    fn test_parameter_services_names_and_types(mut executor: Executor) -> Result<(), RclrsError> {
+        let (test, _client) = construct_test_nodes(&executor, "names_types");
 
         // Avoid flakiness while also finishing faster in most cases by giving
         // this more maximum time but checking each time a graph change is detected.
@@ -486,9 +494,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_list_parameters_service() -> Result<(), RclrsError> {
-        let (mut executor, _test, client_node) = construct_test_nodes("list");
+    fn test_list_parameters_service(mut executor: Executor) -> Result<(), RclrsError> {
+        let (_test, client_node) = construct_test_nodes(&executor, "list");
         let list_client =
             client_node.create_client::<ListParameters>("/list/node/list_parameters")?;
 
@@ -606,9 +613,8 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_get_set_parameters_service() -> Result<(), RclrsError> {
-        let (mut executor, test, client_node) = construct_test_nodes("get_set");
+    fn test_get_set_parameters_service(mut executor: Executor) -> Result<(), RclrsError> {
+        let (test, client_node) = construct_test_nodes(&executor, "get_set");
         let get_client =
             client_node.create_client::<GetParameters>("/get_set/node/get_parameters")?;
         let set_client =
@@ -833,9 +839,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_describe_get_types_parameters_service() -> Result<(), RclrsError> {
-        let (mut executor, _test, client_node) = construct_test_nodes("describe");
+    fn test_describe_get_types_parameters_service(
+        mut executor: Executor,
+    ) -> Result<(), RclrsError> {
+        let (_test, client_node) = construct_test_nodes(&executor, "describe");
         let describe_client = client_node
             .create_client::<DescribeParameters>("/describe/node/describe_parameters")?;
         let get_types_client =
@@ -964,9 +971,10 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_set_parameters_service_triggers_on_change() -> Result<(), RclrsError> {
-        let (mut executor, test, client_node) = construct_test_nodes("on_change_svc");
+    fn test_set_parameters_service_triggers_on_change(
+        mut executor: Executor,
+    ) -> Result<(), RclrsError> {
+        let (test, client_node) = construct_test_nodes(&executor, "on_change_svc");
         let set_client =
             client_node.create_client::<SetParameters>("/on_change_svc/node/set_parameters")?;
 
@@ -1019,9 +1027,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_set_parameters_service_respects_validate() -> Result<(), RclrsError> {
-        let mut executor = Context::default().create_basic_executor();
+    fn test_set_parameters_service_respects_validate(
+        mut executor: Executor,
+    ) -> Result<(), RclrsError> {
         let node = executor
             .create_node(NodeOptions::new("node").namespace("validate_svc"))
             .unwrap();
@@ -1087,9 +1095,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_set_parameters_atomically_respects_validate() -> Result<(), RclrsError> {
-        let mut executor = Context::default().create_basic_executor();
+    fn test_set_parameters_atomically_respects_validate(
+        mut executor: Executor,
+    ) -> Result<(), RclrsError> {
         let node = executor
             .create_node(NodeOptions::new("node").namespace("atomic_validate_svc"))
             .unwrap();
@@ -1174,10 +1182,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_set_parameters_atomically_triggers_on_change_when_all_succeed() -> Result<(), RclrsError>
-    {
-        let mut executor = Context::default().create_basic_executor();
+    fn test_set_parameters_atomically_triggers_on_change_when_all_succeed(
+        mut executor: Executor,
+    ) -> Result<(), RclrsError> {
         let node = executor
             .create_node(NodeOptions::new("node").namespace("atomic_on_change_svc"))
             .unwrap();

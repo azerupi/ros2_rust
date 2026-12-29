@@ -797,7 +797,7 @@ impl<Payload: 'static + Send + Sync> WorkScope for Worker<Payload> {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use crate::{test_helpers::test_on_all_executors, *};
     use ros_env::test_msgs::{
         msg::Empty as EmptyMsg,
         srv::{Empty as EmptySrv, Empty_Request, Empty_Response},
@@ -807,6 +807,8 @@ mod tests {
         time::Duration,
     };
 
+    test_on_all_executors!(test_worker, worker_callbacks_can_replace_themselves);
+
     #[derive(Default, Clone, Copy, Debug)]
     struct TestPayload {
         subscription_count: usize,
@@ -814,9 +816,7 @@ mod tests {
         dynamic_subscription_count: usize,
     }
 
-    #[test]
-    fn test_worker() {
-        let mut executor = Context::default().create_basic_executor();
+    fn test_worker(mut executor: Executor) {
         let node = executor.create_node("test_worker_node").unwrap();
         let worker = node.create_worker(TestPayload::default());
         let _count_sub = worker.create_subscription(
@@ -878,11 +878,9 @@ mod tests {
     }
 
     /// Callbacks of a worker can replace themselves, and the new one gets the next item.
-    #[test]
-    fn worker_callbacks_can_replace_themselves() {
+    fn worker_callbacks_can_replace_themselves(mut executor: Executor) {
         type Slot<T> = Arc<OnceLock<T>>;
 
-        let mut executor = Context::default().create_basic_executor();
         let node = executor.create_node("replace_worker_callbacks").unwrap();
         let worker = node.create_worker(Vec::<&str>::new());
 

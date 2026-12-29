@@ -512,13 +512,16 @@ impl CreateBasicExecutor for Context {
 
 #[cfg(test)]
 mod tests {
-    use crate::*;
+    use crate::{test_helpers::test_on_all_executors, *};
     use std::{sync::Arc, time::Duration};
 
-    #[test]
-    fn test_timeout() {
-        let context = Context::default();
-        let mut executor = context.create_basic_executor();
+    test_on_all_executors!(
+        test_timeout,
+        test_stale_promise_does_not_halt_later_spin,
+        test_halt_spinning_stops_current_spin,
+    );
+
+    fn test_timeout(mut executor: Executor) {
         let _node = executor
             .create_node(&format!("test_timeout_{}", line!()))
             .unwrap();
@@ -536,10 +539,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_stale_promise_does_not_halt_later_spin() {
-        let context = Context::default();
-        let mut executor = context.create_basic_executor();
+    fn test_stale_promise_does_not_halt_later_spin(mut executor: Executor) {
         let _node = executor
             .create_node(&format!("test_stale_promise_{}", line!()))
             .unwrap();
@@ -551,17 +551,15 @@ mod tests {
                 .timeout(Duration::from_millis(50)),
         );
 
-        sender.send(()).unwrap();
+        // The executor may have dropped the promise already.
+        let _ = sender.send(());
 
         let start = std::time::Instant::now();
         executor.spin(SpinOptions::default().timeout(Duration::from_millis(500)));
         assert!(start.elapsed() >= Duration::from_millis(400));
     }
 
-    #[test]
-    fn test_halt_spinning_stops_current_spin() {
-        let context = Context::default();
-        let mut executor = context.create_basic_executor();
+    fn test_halt_spinning_stops_current_spin(mut executor: Executor) {
         let _node = executor
             .create_node(&format!("test_halt_spinning_{}", line!()))
             .unwrap();
