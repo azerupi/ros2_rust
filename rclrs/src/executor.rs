@@ -415,6 +415,12 @@ pub trait ExecutorRuntime: Send {
 /// an executor spins for.
 ///
 /// By default the executor will be allowed to spin indefinitely.
+///
+/// However a spin ends, it first waits until every callback that is running has returned,
+/// and it does not start others in the meantime. So a callback that blocks its thread until
+/// another callback has run, for example the one of a service that it calls, may wait
+/// forever. This can happen with [`SpinOptions::spin_once`] and when a spin stops at a bad
+/// moment. An async callback does not have this problem.
 #[non_exhaustive]
 #[derive(Default)]
 pub struct SpinOptions {
