@@ -22,6 +22,7 @@ mod pump;
 mod spin;
 #[cfg(test)]
 mod tests;
+mod timer_scheduler;
 
 use std::sync::Arc;
 
@@ -30,6 +31,7 @@ use tokio::runtime::{Handle, Runtime};
 
 use pump::PumpShared;
 use spin::ExecutorShared;
+pub(crate) use timer_scheduler::{Alarm, AlarmHandle};
 
 use super::Executor;
 use crate::{
@@ -107,6 +109,8 @@ impl ExecutorRuntime for TokioExecutorRuntime {
 
 impl Drop for TokioExecutorRuntime {
     fn drop(&mut self) {
+        self.shared.timers.shutdown();
+
         // This also drops the pumps, because they are tasks of the runtime.
         if let Some(runtime) = self.runtime.take() {
             if Handle::try_current().is_ok() {

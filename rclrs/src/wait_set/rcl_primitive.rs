@@ -71,6 +71,15 @@ pub trait RclPrimitive: Send + Sync {
 
         Ok(None)
     }
+
+    /// Tells the Tokio executor when this primitive is due, for primitives that become ready
+    /// at a point in time. The middleware has no callback for those.
+    #[cfg(feature = "tokio-executor")]
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    fn alarm(&self) -> Option<crate::executor::Alarm> {
+        None
+    }
 }
 
 /// What [`RclPrimitive::try_execute`] did.
