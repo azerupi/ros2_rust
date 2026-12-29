@@ -374,10 +374,9 @@ impl<Payload: 'static + Send + Sync> WorkerState<Payload> {
     /// [3]: crate::RequestId
     /// [4]: crate::ServiceInfo
     ///
-    /// Note that these signatures all use [`FnMut`] which means, unlike node
-    /// services, the callback can have mutable internal state without needing
-    /// to use [`Mutex`]. This is possible because the [`Worker`] ensures the
-    /// callback cannot run multiple times simultaneously.
+    /// The callback can have mutable internal state without needing to use
+    /// [`Mutex`]. Unlike the callbacks of a node, it also never runs in parallel
+    /// with any other callback of the same [`Worker`].
     ///
     /// Additionally your callback can get mutable access to the worker's
     /// payload by setting the first argument of the callback to `&mut Payload`.

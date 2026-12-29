@@ -27,7 +27,8 @@ where
     F: Future<Output = T::Response> + Send + 'static,
 {
     fn into_async_service_callback(mut self) -> AnyServiceCallback<T, ()> {
-        NodeServiceCallback::OnlyRequest(Box::new(move |request| Box::pin(self(request)))).into()
+        NodeServiceCallback::AsyncOnlyRequest(Box::new(move |request| Box::pin(self(request))))
+            .into()
     }
 }
 
@@ -38,7 +39,7 @@ where
     F: Future<Output = T::Response> + Send + 'static,
 {
     fn into_async_service_callback(mut self) -> AnyServiceCallback<T, ()> {
-        NodeServiceCallback::WithId(Box::new(move |request, request_id| {
+        NodeServiceCallback::AsyncWithId(Box::new(move |request, request_id| {
             Box::pin(self(request, request_id))
         }))
         .into()
@@ -52,7 +53,7 @@ where
     F: Future<Output = T::Response> + Send + 'static,
 {
     fn into_async_service_callback(mut self) -> AnyServiceCallback<T, ()> {
-        NodeServiceCallback::WithInfo(Box::new(move |request, service_info| {
+        NodeServiceCallback::AsyncWithInfo(Box::new(move |request, service_info| {
             Box::pin(self(request, service_info))
         }))
         .into()

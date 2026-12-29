@@ -8,10 +8,11 @@ use std::{
 use rosidl_runtime_rs::{Message, Service as ServiceIDL};
 
 use crate::{
-    error::ToResult, rcl_bindings::*, CallbackSlot, Clock, IntoPrimitiveOptions, MessageCow, Node,
-    NodeHandle, NodeState, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
-    RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    error::{TakeFailedAsNone, ToResult},
+    rcl_bindings::*,
+    CallbackSlot, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle, NodeState, QoSProfile,
+    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, Waitable,
+    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_service_callback;
@@ -106,6 +107,7 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let ServiceOptions { name, qos } = options.into();
+        let is_node_callback = matches!(callback, AnyServiceCallback::Node(_));
         let callback = Arc::new(CallbackSlot::new(callback));
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_service = unsafe { rcl_get_zero_initialized_service() };
@@ -153,6 +155,7 @@ where
                 handle: Arc::clone(&handle),
                 callback: Arc::clone(&callback),
                 commands: Arc::clone(&commands),
+                is_node_callback,
             }),
             Some(Arc::clone(commands.get_guard_condition())),
         );
@@ -281,6 +284,36 @@ struct ServiceExecutable<T: ServiceIDL, Scope: WorkScope> {
     handle: Arc<ServiceHandle>,
     callback: Arc<CallbackSlot<AnyServiceCallback<T, Scope::Payload>>>,
     commands: Arc<WorkerCommands>,
+    /// Whether the callback belongs to a node instead of a worker, which never changes.
+    ///
+    /// Such a callback does not run on the thread that waits for the entities of the node.
+    /// It would hold up all of them, and it could never wait for something that arrives
+    /// there, like the response of another service.
+    is_node_callback: bool,
+}
+
+impl<T, Scope> ServiceExecutable<T, Scope>
+where
+    T: ServiceIDL,
+    Scope: WorkScope,
+{
+    /// Take a request and queue the callback for it, see [`Self::is_node_callback`].
+    fn queue_node_callback(&self) -> Result<(), RclrsError> {
+        let request = self.handle.take_request_with_info::<T>();
+        let Some((msg, info)) = request.take_failed_as_none()? else {
+            return Ok(());
+        };
+
+        let handle = Arc::clone(&self.handle);
+        let slot = Arc::clone(&self.callback);
+        self.commands
+            .run_async(slot.run_in_turn(move |callback| match callback {
+                AnyServiceCallback::Node(callback) => callback.respond(&handle, msg, info),
+                AnyServiceCallback::Worker(_) => None,
+            }));
+
+        Ok(())
+    }
 }
 
 impl<T, Scope> RclPrimitive for ServiceExecutable<T, Scope>
@@ -294,11 +327,14 @@ where
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        let Some(mut callback) = self.callback.take() else {
-            return Ok(());
-        };
+        if self.is_node_callback {
+            return self.queue_node_callback();
+        }
 
-        callback.execute(&self.handle, payload, &self.commands)
+        match self.callback.take().as_deref_mut() {
+            Some(AnyServiceCallback::Worker(callback)) => callback.execute(&self.handle, payload),
+            _ => Ok(()),
+        }
     }
 
     fn kind(&self) -> crate::RclPrimitiveKind {
@@ -528,5 +564,55 @@ mod tests {
         check_names_and_types(service_names_and_types);
 
         Ok(())
+    }
+
+    /// A synchronous callback of a node can change its state, and it can wait for the
+    /// response of another service through a client of the same node.
+    #[test]
+    fn node_callback_is_stateful_and_can_wait_for_its_node() {
+        use crate::{Context, CreateBasicExecutor, Promise, SpinOptions};
+        use ros_env::test_msgs::srv::{BasicTypes, BasicTypes_Request, BasicTypes_Response};
+        use std::{sync::mpsc, thread, time::Duration};
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("node_service_callback").unwrap();
+        let worker = node.create_worker(());
+        let _inner_service = worker
+            .create_service::<BasicTypes, _>("node_callback_inner", |_: BasicTypes_Request| {
+                BasicTypes_Response::default()
+            })
+            .unwrap();
+        let inner = node
+            .create_client::<BasicTypes>("node_callback_inner")
+            .unwrap();
+
+        let mut calls = 0;
+        let _outer_service = node
+            .create_service::<BasicTypes, _>("node_callback", move |request: BasicTypes_Request| {
+                let response: Promise<BasicTypes_Response> = inner.call(request).unwrap();
+                let (sender, receiver) = mpsc::channel();
+                thread::spawn(move || sender.send(futures::executor::block_on(response)));
+                let mut response = receiver
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the inner response never arrived")
+                    .unwrap();
+                calls += 1;
+                response.int32_value = calls;
+
+                response
+            })
+            .unwrap();
+
+        let outer = node.create_client::<BasicTypes>("node_callback").unwrap();
+        let done = executor.commands().run(async move {
+            outer.notify_on_service_ready().await.unwrap();
+            for expected in 1..=2 {
+                let response: Promise<BasicTypes_Response> =
+                    outer.call(BasicTypes_Request::default()).unwrap();
+                assert_eq!(response.await.unwrap().int32_value, expected);
+            }
+        });
+        let options = SpinOptions::new().timeout(Duration::from_secs(10));
+        assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
     }
 }
