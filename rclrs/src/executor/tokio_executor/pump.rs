@@ -36,7 +36,7 @@ use tokio::{
     task::{self, unconstrained},
 };
 
-use super::spin::{catch_unwind, poll_once, ExecutorShared, Panic, Phase};
+use super::spin::{catch_unwind, poll_once, ExecutorShared, Panic, PassTicket, Phase};
 use crate::{
     log_error, worker::run_activity_listeners, Execution, OnReadyHandle, PayloadTask,
     RclPrimitiveKind, ReadyKind, Waitable, WeakActivityListener,
@@ -47,6 +47,7 @@ const MAX_BATCH: usize = 64;
 
 /// The part of a pump that others can access.
 pub(super) struct PumpShared {
+    id: usize,
     executor: Arc<ExecutorShared>,
     mailbox: UnboundedSender<Message>,
     entities: Mutex<Entities>,
@@ -58,20 +59,27 @@ pub(super) struct PumpShared {
     /// Wakes a pump that waits for its turn while it holds a message, because it does not
     /// look at its mailbox then.
     finish: Notify,
+
+    pass: Mutex<PassState>,
 }
 
 impl PumpShared {
     /// Start a pump.
     pub(super) fn spawn(executor: &Arc<ExecutorShared>, payload: Box<dyn Any + Send>) -> Arc<Self> {
+        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
+
         let (mailbox, receiver) = unbounded_channel();
         let shared = Arc::new(Self {
+            id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
             executor: Arc::clone(executor),
             mailbox,
             entities: Mutex::default(),
             listeners: Mutex::default(),
             task: OnceLock::new(),
             finish: Notify::new(),
+            pass: Mutex::default(),
         });
+        executor.add_pump(&shared);
 
         let pump = Pump {
             shared: Arc::clone(&shared),
@@ -79,11 +87,16 @@ impl PumpShared {
             payload,
             phase: executor.subscribe(),
             is_active: false,
+            is_in_pass: false,
         };
         let task = executor.handle().spawn(pump.run());
         let _ = shared.task.set(task.id());
 
         shared
+    }
+
+    pub(super) fn id(&self) -> usize {
+        self.id
     }
 
     pub(super) fn executor(&self) -> &Arc<ExecutorShared> {
@@ -202,6 +215,52 @@ impl PumpShared {
     pub(super) fn add_listener(&self, listener: WeakActivityListener) {
         self.listeners.lock().unwrap().push(listener);
     }
+
+    /// Take part in a pass. A pump that waits for an async callback does not, because
+    /// that callback may need something that only a later spin provides.
+    pub(super) fn join_pass(&self, ticket: PassTicket) {
+        let id = ticket.id;
+        let mut pass = self.pass.lock().unwrap();
+        if pass.is_suspended {
+            return;
+        }
+
+        pass.ticket = Some(ticket);
+        let _ = self.mailbox.send(Message::PassEnd(id));
+    }
+
+    fn may_run_in_pass(&self, id: u64) -> bool {
+        let pass = self.pass.lock().unwrap();
+
+        pass.ticket.as_ref().is_some_and(|ticket| ticket.id == id)
+    }
+
+    /// Give back the ticket of a pass, or of any pass if `id` is `None`.
+    fn finish_pass(&self, id: Option<u64>) {
+        let ticket = {
+            let mut pass = self.pass.lock().unwrap();
+            pass.ticket
+                .take_if(|ticket| id.is_none_or(|id| ticket.id == id))
+        };
+
+        if let Some(ticket) = ticket {
+            ticket.finish(&self.executor);
+        }
+    }
+
+    fn set_suspended(&self, is_suspended: bool) {
+        self.pass.lock().unwrap().is_suspended = is_suspended;
+        if is_suspended {
+            self.finish_pass(None);
+        }
+    }
+}
+
+/// A pump's part in the current pass.
+#[derive(Default)]
+struct PassState {
+    ticket: Option<PassTicket>,
+    is_suspended: bool,
 }
 
 /// What a pump finds in its mailbox.
@@ -210,6 +269,8 @@ enum Message {
     Ready(Arc<Source>),
     /// Run this with the payload.
     Task(PayloadTask),
+    /// Everything that was queued when the pass started has been handled.
+    PassEnd(u64),
     /// Check whether the pump should finish.
     Finish,
 }
@@ -223,6 +284,9 @@ struct Pump {
 
     /// Whether this pump is counted as running user code.
     is_active: bool,
+
+    /// Whether this pump was last allowed to run by a pass instead of a full spin.
+    is_in_pass: bool,
 }
 
 impl Pump {
@@ -240,6 +304,7 @@ impl Pump {
                         self.run_task(task);
                     }
                 }
+                Message::PassEnd(id) => self.shared.finish_pass(Some(id)),
                 Message::Finish => {
                     if self.shared.entities.lock().unwrap().is_finished() {
                         return;
@@ -257,13 +322,25 @@ impl Pump {
             // This has to come before reading the phase. See the docs of `spin`.
             self.shared.executor.enter();
             self.is_active = true;
-            if *self.phase.borrow_and_update() == Phase::Running {
+            let phase = *self.phase.borrow_and_update();
+            let may_run = match phase {
+                Phase::Running => true,
+                Phase::Pass(id) => self.shared.may_run_in_pass(id),
+                Phase::Paused | Phase::Armed => false,
+            };
+
+            if may_run {
+                self.is_in_pass = phase != Phase::Running;
                 return true;
             }
 
             self.leave();
             if source.is_some_and(Source::is_retired) {
                 return false;
+            }
+
+            if phase == Phase::Armed {
+                self.shared.executor.announce_work();
             }
 
             tokio::select! {
@@ -279,6 +356,13 @@ impl Pump {
         }
     }
 
+    /// Record that this pass was not in vain.
+    fn mark_work(&self) {
+        if self.is_in_pass {
+            self.shared.executor.mark_pass_did_work();
+        }
+    }
+
     fn run_task(&mut self, task: PayloadTask) {
         let payload = &mut *self.payload;
         if let Err(panic) = catch(|| task(payload)) {
@@ -286,7 +370,7 @@ impl Pump {
         }
 
         self.run_listeners();
-        self.shared.executor.mark_work();
+        self.mark_work();
     }
 
     /// Run one batch of a source and settle its credits.
@@ -303,7 +387,7 @@ impl Pump {
         let future = self.run_batch(waitable, source, &cell, &mut batch);
 
         if batch.did_work {
-            self.shared.executor.mark_work();
+            self.mark_work();
         }
 
         if let Some(future) = future {
@@ -386,8 +470,12 @@ impl Pump {
         let result = match poll_once(&mut future).await {
             Poll::Ready(result) => result,
             Poll::Pending => {
+                self.shared.set_suspended(true);
                 self.leave();
-                future.await
+                let result = future.await;
+                self.shared.set_suspended(false);
+
+                result
             }
         };
 
@@ -413,6 +501,9 @@ impl Drop for Pump {
         }
 
         self.leave();
+        // In this order, or a new pass could still ask this pump to join.
+        self.shared.executor.remove_pump(self.shared.id);
+        self.shared.finish_pass(None);
         close_and_drain(&mut self.mailbox);
     }
 }

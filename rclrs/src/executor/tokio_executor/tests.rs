@@ -354,6 +354,50 @@ fn spin_once_waits_for_work() {
     assert_eq!(result.try_recv(), Ok(Some(())));
 }
 
+/// `spin_once` and a spin without any time run everything that is ready, but nothing that
+/// arrives later. So they end even if a callback produces more and more work, or never
+/// finishes.
+#[test]
+fn passes_run_what_is_ready() {
+    let mut executor = executor_with_threads(4);
+    let node = node(&executor, "passes");
+    let topic = "ready".reliable().keep_all();
+    let count = Arc::new(AtomicUsize::new(0));
+    let subscriptions = [(); 5].map(|_| {
+        let count = Arc::clone(&count);
+
+        node.create_subscription(topic, move |_: Empty| {
+            count.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let _suspended = node.create_async_subscription(topic, |_: Empty| std::future::pending());
+
+    let feedback = node.create_publisher("feedback").unwrap();
+    let feedback_count = Arc::new(AtomicUsize::new(0));
+    let (feedback_cb, count_cb) = (Arc::clone(&feedback), Arc::clone(&feedback_count));
+    let _feedback = node.create_subscription("feedback", move |_: Empty| {
+        count_cb.fetch_add(1, Ordering::SeqCst);
+        for _ in 0..2 {
+            feedback_cb.publish(Empty::default()).unwrap();
+        }
+    });
+    feedback.publish(Empty::default()).unwrap();
+
+    let publisher = node.create_publisher(topic).unwrap();
+    for i in 1..=50 {
+        publisher.publish(Empty::default()).unwrap();
+        if i % 2 == 0 {
+            assert_eq!(executor.spin(SpinOptions::spin_once()), []);
+        } else {
+            executor.spin(SpinOptions::new().timeout(Duration::ZERO));
+        }
+
+        assert_eq!(count.load(Ordering::SeqCst), i * subscriptions.len());
+        let feedback_count = feedback_count.load(Ordering::SeqCst);
+        assert!((i..=65 * i).contains(&feedback_count), "{feedback_count}");
+    }
+}
+
 /// A panic comes out of the spin in which it happens. The executor can go on after that.
 #[test]
 fn panics_continue_out_of_spin() {
@@ -387,6 +431,26 @@ fn panics_of_callbacks_continue_out_of_spin() {
         assert_eq!(catch_spin(&mut executor).as_deref(), Some("sync"));
         asynchronous.publish(message(number)).unwrap();
         assert_eq!(catch_spin(&mut executor).as_deref(), Some("async"));
+    }
+}
+
+/// A panic also belongs to the right spin if it comes from the first poll of an async
+/// callback, which runs in another task.
+#[test]
+fn spin_once_reports_panics_of_async_callbacks() {
+    let mut executor = executor_with_threads(4);
+    let node = node(&executor, "spin_once_panic");
+    let _service =
+        node.create_async_service::<srv::Empty, _>("spin_once_panic", |_: Empty_Request| async {
+            // Unlike `panic!`, this does not print anything.
+            std::panic::resume_unwind(Box::new(()))
+        });
+    let client = node.create_client::<srv::Empty>("spin_once_panic").unwrap();
+
+    for _ in 0..1000 {
+        let _response: Promise<Empty_Response> = client.call(Empty_Request::default()).unwrap();
+        let spin = AssertUnwindSafe(|| executor.spin(SpinOptions::spin_once().timeout(LIMIT)));
+        assert!(catch_unwind(spin).is_err());
     }
 }
 

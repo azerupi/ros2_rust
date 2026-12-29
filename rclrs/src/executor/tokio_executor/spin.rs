@@ -8,12 +8,13 @@
 
 use std::{
     any::Any,
+    collections::HashMap,
     future::Future,
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex,
+        Arc, Mutex, Weak,
     },
     task::Poll,
     time::{Duration, Instant},
@@ -29,6 +30,7 @@ use tokio::{
     task,
 };
 
+use super::pump::PumpShared;
 use crate::{log_error, Context, Promise, RclReturnCode, RclrsError, SpinConditions};
 
 /// How often a spin checks for changes that nothing announces, which is only the
@@ -59,9 +61,13 @@ pub(super) struct ExecutorShared {
     /// checks all of its conditions on every wake, so a surplus wake is harmless.
     wake: Notify,
 
-    /// Set while a spin that should end after some work has not seen any.
-    is_waiting_for_work: AtomicBool,
+    /// Set by a pump that has work while the phase is [`Phase::Armed`].
+    work_available: AtomicBool,
 
+    /// Whether anything ran during the current pass.
+    pass_did_work: AtomicBool,
+
+    pumps: Mutex<PumpList>,
     outcome: Mutex<Outcome>,
 
     /// Set together with an entry in `outcome`, and ends the spin.
@@ -79,7 +85,9 @@ impl ExecutorShared {
             active: AtomicUsize::new(0),
             closing: AtomicBool::new(false),
             wake: Notify::new(),
-            is_waiting_for_work: AtomicBool::new(false),
+            work_available: AtomicBool::new(false),
+            pass_did_work: AtomicBool::new(false),
+            pumps: Mutex::default(),
             outcome: Mutex::default(),
             failed: AtomicBool::new(false),
         })
@@ -88,12 +96,23 @@ impl ExecutorShared {
     /// Run the executor until the conditions say to stop, and wait until no callback
     /// is running anymore.
     pub(super) async fn spin(self: Arc<Self>, conditions: SpinConditions) -> Outcome {
+        let only_one_pass = conditions.options.only_next_available_work;
+        let no_time = conditions.options.timeout == Some(Duration::ZERO);
         let mut stop = StopConditions::new(conditions);
 
-        self.is_waiting_for_work
-            .store(stop.only_next_available_work, Ordering::Release);
-        self.set_phase(Phase::Running);
-        let reason = self.wait_until_stopped(&mut stop).await;
+        let reason = if only_one_pass {
+            self.spin_once(&mut stop).await
+        } else if no_time {
+            // Opening the gate for no time at all would run nothing. Run what is
+            // ready instead, like a wait set with a zero timeout does.
+            self.run_pass(&mut stop)
+                .await
+                .unwrap_or(StopReason::Timeout)
+        } else {
+            self.set_phase(Phase::Running);
+            self.wait_until_stopped(&mut stop).await
+        };
+
         self.quiesce().await;
 
         let mut outcome = self.take_outcome();
@@ -107,22 +126,81 @@ impl ExecutorShared {
         outcome
     }
 
-    async fn wait_until_stopped(&self, stop: &mut StopConditions) -> StopReason {
+    /// Wait until some work is available and then run it.
+    async fn spin_once(&self, stop: &mut StopConditions) -> StopReason {
         loop {
-            if let Some(reason) = self.check(stop) {
+            if let Some(reason) = self.run_pass(stop).await {
                 return reason;
             }
 
-            self.next_change(stop).await;
+            if self.pass_did_work.load(Ordering::Acquire) {
+                return StopReason::Finished;
+            }
+
+            // Nothing was ready. Wait for the first pump that receives something.
+            self.work_available.store(false, Ordering::Release);
+            self.set_phase(Phase::Armed);
+            while !self.work_available.load(Ordering::Acquire) {
+                if let Some(reason) = self.check(stop, stop.deadline) {
+                    return reason;
+                }
+
+                self.next_change(stop, stop.deadline).await;
+            }
+        }
+    }
+
+    /// Let every pump run the work that is queued right now, but nothing that arrives
+    /// later, so that this ends even if messages arrive faster than they are handled.
+    /// Returns a reason if the spin should stop before the pass is complete. A timeout
+    /// does not interrupt a pass.
+    async fn run_pass(&self, stop: &mut StopConditions) -> Option<StopReason> {
+        let pass = Arc::new(Pass::default());
+        self.pass_did_work.store(false, Ordering::Release);
+
+        {
+            // This lock keeps a pump that is created meanwhile out of this pass.
+            let mut pumps = self.pumps.lock().unwrap();
+            pumps.last_pass += 1;
+            let id = pumps.last_pass;
+            pass.remaining.store(1, Ordering::Release);
+
+            for pump in pumps.pumps.values().filter_map(Weak::upgrade) {
+                pass.remaining.fetch_add(1, Ordering::AcqRel);
+                pump.join_pass(PassTicket {
+                    id,
+                    pass: Arc::clone(&pass),
+                });
+            }
+
+            pass.remaining.fetch_sub(1, Ordering::AcqRel);
+            self.set_phase(Phase::Pass(id));
+        }
+
+        while pass.remaining.load(Ordering::Acquire) > 0 {
+            if let Some(reason) = self.check(stop, None) {
+                return Some(reason);
+            }
+
+            self.next_change(stop, None).await;
+        }
+
+        None
+    }
+
+    async fn wait_until_stopped(&self, stop: &mut StopConditions) -> StopReason {
+        loop {
+            if let Some(reason) = self.check(stop, stop.deadline) {
+                return reason;
+            }
+
+            self.next_change(stop, stop.deadline).await;
         }
     }
 
     /// Whether the spin should stop now.
-    fn check(&self, stop: &StopConditions) -> Option<StopReason> {
-        let is_work_done =
-            stop.only_next_available_work && !self.is_waiting_for_work.load(Ordering::Acquire);
-        if is_work_done
-            || stop.promise_resolved
+    fn check(&self, stop: &StopConditions, deadline: Option<Instant>) -> Option<StopReason> {
+        if stop.promise_resolved
             || stop.halt_spinning.load(Ordering::Acquire)
             || self.failed.load(Ordering::Acquire)
             || !stop.context.ok()
@@ -130,15 +208,15 @@ impl ExecutorShared {
             return Some(StopReason::Finished);
         }
 
-        stop.deadline
+        deadline
             .is_some_and(|deadline| Instant::now() >= deadline)
             .then_some(StopReason::Timeout)
     }
 
     /// Wait for anything that could change the result of [`check`][Self::check].
-    async fn next_change(&self, stop: &mut StopConditions) {
+    async fn next_change(&self, stop: &mut StopConditions, deadline: Option<Instant>) {
         let mut wait = CONTEXT_POLL;
-        if let Some(deadline) = stop.deadline {
+        if let Some(deadline) = deadline {
             wait = wait.min(deadline.saturating_duration_since(Instant::now()));
         }
 
@@ -201,12 +279,24 @@ impl ExecutorShared {
         }
     }
 
-    /// Called by a pump that ran something.
-    pub(super) fn mark_work(&self) {
-        if self.is_waiting_for_work.load(Ordering::Relaxed) {
-            self.is_waiting_for_work.store(false, Ordering::Release);
-            self.wake();
-        }
+    /// Called by a pump that has work while the phase is [`Phase::Armed`].
+    pub(super) fn announce_work(&self) {
+        self.work_available.store(true, Ordering::Release);
+        self.wake();
+    }
+
+    pub(super) fn mark_pass_did_work(&self) {
+        self.pass_did_work.store(true, Ordering::Release);
+    }
+
+    /// Start tracking a pump.
+    pub(super) fn add_pump(&self, pump: &Arc<PumpShared>) {
+        let mut pumps = self.pumps.lock().unwrap();
+        pumps.pumps.insert(pump.id(), Arc::downgrade(pump));
+    }
+
+    pub(super) fn remove_pump(&self, id: usize) {
+        self.pumps.lock().unwrap().pumps.remove(&id);
     }
 
     /// Report an error, which ends the spin that is running or the next one.
@@ -313,8 +403,49 @@ impl ExecutorShared {
 pub(super) enum Phase {
     /// Nothing may run.
     Paused,
+    /// Nothing may run, but a pump that has work announces it.
+    Armed,
     /// Everything may run.
     Running,
+    /// Pumps that hold the ticket of this pass may run until they reach its marker.
+    Pass(u64),
+}
+
+/// All pumps of an executor.
+#[derive(Default)]
+struct PumpList {
+    pumps: HashMap<usize, Weak<PumpShared>>,
+    last_pass: u64,
+}
+
+/// One round over all pumps.
+#[derive(Default)]
+struct Pass {
+    remaining: AtomicUsize,
+}
+
+/// Held by a pump until it is done with a pass. Dropping it reports that, so a pump
+/// that disappears cannot keep the controller waiting.
+pub(super) struct PassTicket {
+    pub(super) id: u64,
+    pass: Arc<Pass>,
+}
+
+impl PassTicket {
+    /// Give up the ticket and wake the controller if it was the last one.
+    pub(super) fn finish(self, shared: &ExecutorShared) {
+        let pass = Arc::clone(&self.pass);
+        drop(self);
+        if pass.remaining.load(Ordering::Acquire) == 0 {
+            shared.wake();
+        }
+    }
+}
+
+impl Drop for PassTicket {
+    fn drop(&mut self) {
+        self.pass.remaining.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Counts as running user code until it is dropped.
@@ -361,7 +492,6 @@ struct StopConditions {
     /// behind and one that resolves late cannot stop a later spin.
     promise: Option<Promise<()>>,
     promise_resolved: bool,
-    only_next_available_work: bool,
 }
 
 impl StopConditions {
@@ -377,7 +507,6 @@ impl StopConditions {
                 .and_then(|timeout| Instant::now().checked_add(timeout)),
             promise: options.until_promise_resolved,
             promise_resolved: false,
-            only_next_available_work: options.only_next_available_work,
         }
     }
 }
