@@ -261,7 +261,7 @@ mod tests {
     use ros_env::example_interfaces::action::{
         Fibonacci, Fibonacci_Feedback, Fibonacci_Goal, Fibonacci_Result,
     };
-    use std::time::Duration;
+    use std::{sync::Arc, time::Duration};
     use tokio::sync::mpsc::unbounded_channel;
 
     /// Regression: the action server's expired-goals timer borrows the node's
@@ -681,6 +681,58 @@ mod tests {
         fn continue_after_cancelling(mut self) -> Self {
             self.continue_after_cancelling = true;
             self
+        }
+    }
+
+    /// The callback of a server can replace itself while it handles a goal.
+    #[test]
+    fn goal_callbacks_can_replace_themselves() {
+        use std::sync::{mpsc, OnceLock};
+
+        async fn execute(goal: RequestedGoal<Fibonacci>, sequence: Vec<i32>) -> TerminatedGoal {
+            match goal.accept().begin() {
+                BeginAcceptedGoal::Execute(goal) => {
+                    goal.succeeded_with(Fibonacci_Result { sequence })
+                }
+                BeginAcceptedGoal::Cancel(goal) => {
+                    goal.cancelled_with(Fibonacci_Result { sequence })
+                }
+            }
+        }
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("replaced_goal_callback").unwrap();
+        let this = Arc::new(OnceLock::<ActionServer<Fibonacci>>::new());
+        let this_cb = Arc::clone(&this);
+        let server = node
+            .create_action_server("replaced_goal_callback", move |goal| {
+                let server = this_cb.get().unwrap();
+                server.set_callback(|goal| execute(goal, vec![2]));
+
+                execute(goal, vec![1])
+            })
+            .unwrap();
+        let _ = this.set(server);
+        let client = node
+            .create_action_client::<Fibonacci>("replaced_goal_callback")
+            .unwrap();
+
+        // Use another thread, so that a deadlock fails the test instead of blocking it.
+        let (sender, results) = mpsc::channel();
+        std::thread::spawn(move || {
+            let done = executor.commands().run(async move {
+                for _ in 0..3 {
+                    let goal = client.request_goal(Fibonacci_Goal { order: 1 });
+                    let (_, result) = goal.await.unwrap().result.await;
+                    let _ = sender.send(result.sequence);
+                }
+            });
+            executor.spin(SpinOptions::new().until_promise_resolved(done));
+        });
+
+        for expected in [1, 2, 2] {
+            let result = results.recv_timeout(Duration::from_secs(10));
+            assert_eq!(result, Ok(vec![expected]));
         }
     }
 }
