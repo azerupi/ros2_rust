@@ -389,14 +389,14 @@ enum StopReason {
 }
 
 /// The future of a callback that turns a panic into a value.
-type CallbackFuture = CatchUnwind<AssertUnwindSafe<BoxFuture<'static, ()>>>;
+pub(super) type CallbackFuture = CatchUnwind<AssertUnwindSafe<BoxFuture<'static, ()>>>;
 
-fn catch_unwind(future: BoxFuture<'static, ()>) -> CallbackFuture {
+pub(super) fn catch_unwind(future: BoxFuture<'static, ()>) -> CallbackFuture {
     AssertUnwindSafe(future).catch_unwind()
 }
 
 /// Poll a future exactly once.
-async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+pub(super) async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     let mut future = Pin::new(future);
 
     std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await

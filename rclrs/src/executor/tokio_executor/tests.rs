@@ -92,7 +92,7 @@ fn messages_arrive_in_order() {
         publisher.publish(message(number)).unwrap();
     }
 
-    let received: [Arc<Mutex<Vec<i64>>>; 2] = Default::default();
+    let received: [Arc<Mutex<Vec<i64>>>; 3] = Default::default();
     let numbers = Arc::clone(&received[0]);
     let _of_node = node.create_subscription(topic, move |msg: BasicTypes| {
         numbers.lock().unwrap().push(msg.int64_value);
@@ -103,6 +103,17 @@ fn messages_arrive_in_order() {
         .create_subscription(topic, move |msg: BasicTypes| {
             numbers.lock().unwrap().push(msg.int64_value);
         });
+
+    let numbers = Arc::clone(&received[2]);
+    let _async = node.create_async_subscription(topic, move |msg: BasicTypes| {
+        let numbers = Arc::clone(&numbers);
+        async move {
+            if msg.int64_value % 1000 == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            numbers.lock().unwrap().push(msg.int64_value);
+        }
+    });
 
     let has_all = |count: i64| {
         let has_all = |numbers: &Arc<Mutex<Vec<_>>>| numbers.lock().unwrap().len() >= count as _;
@@ -157,6 +168,39 @@ fn only_different_workers_run_in_parallel() {
         let options = SpinOptions::new().timeout(LIMIT);
         assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
     }
+}
+
+/// While an async subscription callback runs, the history setting of the subscription
+/// decides which messages are kept. So the callback gets recent messages instead of a
+/// growing backlog. Neither that nor a callback that never finishes holds up a spin.
+#[test]
+fn async_subscription_callbacks_apply_the_history_setting() {
+    let mut executor = executor_with_threads(2);
+    let node = node(&executor, "history");
+    let received: Arc<Mutex<Vec<i64>>> = Default::default();
+    let received_cb = Arc::clone(&received);
+    let (finish, may_finish) = tokio::sync::watch::channel(false);
+    let topic = "history".reliable().keep_last(1);
+    let _subscription = node.create_async_subscription(topic, move |msg: BasicTypes| {
+        received_cb.lock().unwrap().push(msg.int64_value);
+        let mut may_finish = may_finish.clone();
+        async move {
+            may_finish.wait_for(|may_finish| *may_finish).await.unwrap();
+        }
+    });
+    let publisher = node.create_publisher(topic).unwrap();
+
+    publisher.publish(message(0)).unwrap();
+    spin_until(&mut executor, || received.lock().unwrap().len() == 1);
+    for number in 1..=10 {
+        publisher.publish(message(number)).unwrap();
+        executor.spin(SpinOptions::new().timeout(Duration::from_millis(2)));
+    }
+    assert_eq!(*received.lock().unwrap(), [0]);
+
+    finish.send(true).unwrap();
+    spin_until(&mut executor, || received.lock().unwrap().len() == 2);
+    assert_eq!(*received.lock().unwrap(), [0, 10]);
 }
 
 /// One slow async request does not hold up the next one, not even with a single thread.
