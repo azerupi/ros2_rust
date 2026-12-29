@@ -8,7 +8,7 @@ use std::{
 use rosidl_runtime_rs::Message;
 
 use crate::{
-    error::ToResult, log_fatal, rcl_bindings::*, IntoPrimitiveOptions, MessageCow, Node,
+    error::ToResult, log_fatal, rcl_bindings::*, Execution, IntoPrimitiveOptions, MessageCow, Node,
     OnReadyHandle, OnReadyRegistration, Promise, QoSProfile, RclPrimitive, RclPrimitiveHandle,
     RclPrimitiveKind, RclReturnCode, RclrsError, ReadyKind, ServiceInfo, Waitable,
     WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
@@ -458,7 +458,22 @@ impl<T> RclPrimitive for ClientExecutable<T>
 where
     T: rosidl_runtime_rs::Service,
 {
-    unsafe fn execute(&mut self, ready: ReadyKind, _: &mut dyn Any) -> Result<(), RclrsError> {
+    unsafe fn execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<(), RclrsError> {
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.try_execute(ready, payload) }?;
+
+        Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        _: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
         ready.for_basic()?;
         self.board.lock().unwrap().execute(&self.handle)
     }
@@ -532,7 +547,7 @@ where
         self.active_requests.insert(sequence_number, sender);
     }
 
-    fn execute(&mut self, handle: &Arc<ClientHandle>) -> Result<(), RclrsError> {
+    fn execute(&mut self, handle: &Arc<ClientHandle>) -> Result<Execution, RclrsError> {
         match self.take_response(handle) {
             Ok((response, info)) => {
                 let seq = info.request_id.sequence_number;
@@ -548,17 +563,21 @@ where
                         ..
                     } => {
                         // This is okay, it means a spurious wakeup happened
+                        return Ok(Execution::NoWork);
                     }
                     err => {
                         log_fatal!(
                             "rclrs.client.execute",
                             "Error while taking a response for a client: {err}",
                         );
+
+                        return Ok(Execution::NoWork);
                     }
                 }
             }
         }
-        Ok(())
+
+        Ok(Execution::Ran)
     }
 
     fn take_response(

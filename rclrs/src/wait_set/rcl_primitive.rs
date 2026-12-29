@@ -1,5 +1,7 @@
 use std::{any::Any, sync::MutexGuard};
 
+use futures::future::BoxFuture;
+
 use crate::{
     log_error, rcl_bindings::*, InnerGuardConditionHandle, OnReadyHandle, RclrsError, ToResult,
 };
@@ -25,6 +27,26 @@ pub trait RclPrimitive: Send + Sync {
     unsafe fn execute(&mut self, ready: ReadyKind, payload: &mut dyn Any)
         -> Result<(), RclrsError>;
 
+    /// Like [`execute`][Self::execute], but tells the executor what happened.
+    ///
+    /// An executor that is driven by events needs this to know when a primitive has no more
+    /// work, and to decide where the future of an async callback runs. The default
+    /// implementation calls [`execute`][Self::execute] and returns [`Execution::Unknown`].
+    ///
+    /// # Safety
+    ///
+    /// The requirements are the same as for [`execute`][Self::execute].
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.execute(ready, payload) }?;
+
+        Ok(Execution::Unknown)
+    }
+
     /// Indicate what kind of primitive this is.
     fn kind(&self) -> RclPrimitiveKind;
 
@@ -48,6 +70,36 @@ pub trait RclPrimitive: Send + Sync {
         let _ = on_ready;
 
         Ok(None)
+    }
+}
+
+/// What [`RclPrimitive::try_execute`] did.
+#[non_exhaustive]
+pub enum Execution {
+    /// There was nothing to do, for example because no message was available.
+    NoWork,
+    /// One item was processed.
+    Ran,
+    /// One item was taken and handed to an async callback. The callback is only
+    /// finished when this future is, and the executor decides where to run it.
+    Pending(BoxFuture<'static, ()>),
+    /// The primitive does not report what it did.
+    Unknown,
+}
+
+impl Execution {
+    /// Turn a failed take into [`Execution::NoWork`]. A take can fail when a
+    /// primitive is woken up although nothing is available, which is harmless.
+    pub(crate) fn from_take(result: Result<Self, RclrsError>) -> Result<Self, RclrsError> {
+        match result {
+            Err(err) if err.is_take_failed() => Ok(Self::NoWork),
+            other => other,
+        }
+    }
+
+    /// The outcome of a callback, which returns a future if it is async.
+    pub(crate) fn from_callback(future: Option<BoxFuture<'static, ()>>) -> Self {
+        future.map_or(Self::Ran, Self::Pending)
     }
 }
 
@@ -307,5 +359,113 @@ impl Default for ActionClientReady {
             cancel_response: false,
             result_response: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        test_helpers::WaitableCollector, Context, IntoNodeOptions, Promise, Waitable, Worker,
+    };
+    use futures::FutureExt;
+    use ros_env::test_msgs::{msg, srv};
+    use std::{sync::mpsc::Receiver, thread, time::Duration};
+
+    /// Each kind of callback reports whether it was called, and only an async one leaves a
+    /// future behind.
+    #[test]
+    fn callbacks_report_what_they_did() {
+        let (runtime, waitables) = WaitableCollector::new();
+        let executor = Context::default().create_executor(runtime);
+        let node = executor
+            .create_node("report_execution".start_parameter_services(false))
+            .unwrap();
+        let worker: Worker<()> = node.create_worker(());
+        let topic = "report_execution";
+        let empty_type = || "test_msgs/msg/Empty".try_into().unwrap();
+        let _: Vec<_> = waitables.try_iter().collect();
+
+        let _regular = node.create_subscription(topic, |_: msg::Empty| {});
+        let mut regular = next_waitable(&waitables);
+        let _of_worker = worker.create_subscription(topic, |_: msg::Empty| {});
+        let mut of_worker = next_waitable(&waitables);
+        let _asynchronous = node.create_async_subscription(topic, |_: msg::Empty| async {});
+        let mut asynchronous = next_waitable(&waitables);
+        let _dynamic = node.create_dynamic_subscription(empty_type(), topic, |_, _| {});
+        let mut dynamic = next_waitable(&waitables);
+        let _dynamic_of_worker =
+            worker.create_dynamic_subscription(empty_type(), topic, |_, _, _| {});
+        let mut dynamic_of_worker = next_waitable(&waitables);
+
+        let publisher = node.create_publisher(topic).unwrap();
+        while publisher.get_subscription_count().unwrap() < 5 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        publisher.publish(msg::Empty::default()).unwrap();
+        for waitable in [
+            &mut regular,
+            &mut of_worker,
+            &mut dynamic,
+            &mut dynamic_of_worker,
+        ] {
+            assert!(matches!(wait_for_execution(waitable), Execution::Ran));
+            assert!(matches!(try_execute(waitable), Execution::NoWork));
+        }
+        assert!(matches!(
+            wait_for_execution(&mut asynchronous),
+            Execution::Pending(_)
+        ));
+
+        let _service = node.create_async_service::<srv::Empty, _>(
+            "report_execution",
+            |_: srv::Empty_Request| async { srv::Empty_Response::default() },
+        );
+        let mut service = next_waitable(&waitables);
+        let client = node
+            .create_client::<srv::Empty>("report_execution")
+            .unwrap();
+        let mut client_waitable = next_waitable(&waitables);
+        while !client.service_is_ready().unwrap() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(matches!(try_execute(&mut service), Execution::NoWork));
+
+        let response: Promise<srv::Empty_Response> =
+            client.call(srv::Empty_Request::default()).unwrap();
+        let Execution::Pending(callback) = wait_for_execution(&mut service) else {
+            panic!("the async callback did not return a future");
+        };
+        assert!(matches!(
+            try_execute(&mut client_waitable),
+            Execution::NoWork
+        ));
+        callback.now_or_never().unwrap();
+        assert!(matches!(
+            wait_for_execution(&mut client_waitable),
+            Execution::Ran
+        ));
+        assert!(response.now_or_never().unwrap().is_ok());
+    }
+
+    fn next_waitable(waitables: &Receiver<Waitable>) -> Waitable {
+        waitables.try_recv().unwrap()
+    }
+
+    fn try_execute(waitable: &mut Waitable) -> Execution {
+        // SAFETY: Both the payload of a node and the one of the worker are `()`.
+        unsafe { waitable.primitive.try_execute(ReadyKind::Basic, &mut ()) }.unwrap()
+    }
+
+    /// Execute a primitive until its item has arrived.
+    fn wait_for_execution(waitable: &mut Waitable) -> Execution {
+        for _ in 0..5000 {
+            match try_execute(waitable) {
+                Execution::NoWork => thread::sleep(Duration::from_millis(1)),
+                execution => return execution,
+            }
+        }
+
+        panic!("nothing arrived");
     }
 }

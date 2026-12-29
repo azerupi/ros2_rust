@@ -13,10 +13,10 @@ use super::{
     MessageStructure, MessageTypeName,
 };
 use crate::{
-    error::TakeFailedAsNone, rcl_bindings::*, CallbackSlot, MessageInfo, Node, NodeHandle,
-    OnReadyHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
-    SubscriptionHandle, SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope,
-    Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    error::TakeFailedAsNone, rcl_bindings::*, CallbackSlot, Execution, MessageInfo, Node,
+    NodeHandle, OnReadyHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError,
+    ReadyKind, SubscriptionHandle, SubscriptionOptions, ToResult, Waitable, WaitableLifecycle,
+    WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 /// Struct for receiving messages whose type is not known at compile time.
@@ -167,7 +167,7 @@ impl<Payload: 'static> WorkerDynamicSubscriptionCallback<Payload> {
         &mut self,
         executable: &DynamicSubscriptionExecutable<Payload>,
         any_payload: &mut dyn Any,
-    ) -> Result<(), RclrsError> {
+    ) -> Result<Execution, RclrsError> {
         let Some(payload) = any_payload.downcast_mut::<Payload>() else {
             return Err(RclrsError::InvalidPayload {
                 expected: std::any::TypeId::of::<Payload>(),
@@ -175,11 +175,12 @@ impl<Payload: 'static> WorkerDynamicSubscriptionCallback<Payload> {
             });
         };
 
-        if let Some((message, info)) = executable.take().take_failed_as_none()? {
-            self(payload, message, info);
-        }
+        let Some((message, info)) = executable.take().take_failed_as_none()? else {
+            return Ok(Execution::NoWork);
+        };
+        self(payload, message, info);
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 }
 
@@ -225,14 +226,37 @@ impl<Payload: 'static> RclPrimitive for DynamicSubscriptionExecutable<Payload> {
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
-        ready.for_basic()?;
         if self.is_node_callback {
+            ready.for_basic()?;
+
             return self.queue_node_callback();
         }
 
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.try_execute(ready, payload) }?;
+
+        Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        ready.for_basic()?;
+
         match self.callback.take().as_deref_mut() {
             Some(DynamicSubscriptionCallback::Worker(callback)) => callback.execute(self, payload),
-            _ => Ok(()),
+            Some(callback) => {
+                let Some((message, info)) = self.take().take_failed_as_none()? else {
+                    return Ok(Execution::NoWork);
+                };
+
+                Ok(Execution::from_callback(
+                    callback.run_on_node(message, info),
+                ))
+            }
+            None => Ok(Execution::NoWork),
         }
     }
 

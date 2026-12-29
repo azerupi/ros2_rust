@@ -1,6 +1,6 @@
 use rosidl_runtime_rs::Service;
 
-use crate::{RclrsError, RclrsErrorFilter, RequestId, ServiceHandle, ServiceInfo};
+use crate::{Execution, RclrsError, RequestId, ServiceHandle, ServiceInfo};
 
 use std::{any::Any, sync::Arc};
 
@@ -32,7 +32,7 @@ where
         &mut self,
         handle: &Arc<ServiceHandle>,
         any_payload: &mut dyn Any,
-    ) -> Result<(), RclrsError> {
+    ) -> Result<Execution, RclrsError> {
         let Some(payload) = any_payload.downcast_mut::<Payload>() else {
             return Err(RclrsError::InvalidPayload {
                 expected: std::any::TypeId::of::<Payload>(),
@@ -62,9 +62,9 @@ where
                 }
             }
 
-            Ok(())
+            Ok(Execution::Ran)
         };
 
-        evaluate().take_failed_ok()
+        Execution::from_take(evaluate())
     }
 }
