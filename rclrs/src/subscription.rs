@@ -11,9 +11,9 @@ use crate::{
     log_error,
     qos::QoSProfile,
     rcl_bindings::*,
-    CallbackSlot, IntoPrimitiveOptions, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle,
-    RclPrimitiveKind, RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker,
-    WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    CallbackSlot, IntoPrimitiveOptions, Node, NodeHandle, OnReadyHandle, OnReadyRegistration,
+    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, Waitable,
+    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_subscription_callback;
@@ -347,6 +347,17 @@ where
     fn handle(&self) -> RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::Subscription(self.handle.lock())
     }
+
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let registration = self
+            .handle
+            .register_on_ready(move |n| on_ready(ReadyKind::Basic, n))?;
+
+        Ok(Some(Box::new(registration)))
+    }
 }
 
 // SAFETY: The functions accessing this type, including drop(), shouldn't care about the thread
@@ -366,6 +377,21 @@ pub(crate) struct SubscriptionHandle {
 impl SubscriptionHandle {
     pub(crate) fn lock(&self) -> MutexGuard<'_, rcl_subscription_t> {
         self.rcl_subscription.lock().unwrap()
+    }
+
+    /// Call `on_ready` for new messages, see [`RclPrimitive::register_on_ready`].
+    pub(crate) fn register_on_ready(
+        self: &Arc<Self>,
+        on_ready: impl Fn(usize) + Send + Sync + 'static,
+    ) -> Result<OnReadyRegistration<Self>, RclrsError> {
+        OnReadyRegistration::new(
+            Arc::clone(self),
+            // SAFETY: The caller provides a valid callback, and the handle is valid.
+            |handle, callback, data| unsafe {
+                rcl_subscription_set_on_new_message_callback(&*handle.lock(), callback, data)
+            },
+            on_ready,
+        )
     }
 
     pub(crate) fn topic_name(&self) -> String {

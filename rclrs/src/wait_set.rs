@@ -10,6 +10,9 @@ use crate::{
 mod guard_condition;
 pub use guard_condition::*;
 
+mod on_ready;
+pub use on_ready::*;
+
 mod rcl_primitive;
 pub use rcl_primitive::*;
 

@@ -6,9 +6,18 @@ pub(crate) use self::graph_helpers::*;
 pub(crate) fn assert_send<T: Send>() {}
 pub(crate) fn assert_sync<T: Sync>() {}
 
-use crate::{Context, Executor, InitOptions, SpinOptions};
+use crate::{
+    Context, Executor, ExecutorChannel, ExecutorRuntime, ExecutorWorkerOptions, InitOptions,
+    PayloadTask, RclrsError, SpinConditions, SpinOptions, Waitable, WeakActivityListener,
+    WorkerChannel,
+};
+use futures::future::BoxFuture;
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{channel, Receiver, Sender},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -49,4 +58,55 @@ pub(crate) fn isolated_context() -> Context {
     let options = InitOptions::default().with_domain_id(Some(domain_id));
 
     Context::new([], options).unwrap()
+}
+
+/// An executor that never runs anything. It hands its waitables to the test instead.
+#[derive(Clone)]
+pub(crate) struct WaitableCollector {
+    waitables: Sender<Waitable>,
+}
+
+impl WaitableCollector {
+    pub(crate) fn new() -> (Self, Receiver<Waitable>) {
+        let (waitables, receiver) = channel();
+
+        (Self { waitables }, receiver)
+    }
+}
+
+impl ExecutorRuntime for WaitableCollector {
+    fn channel(&self) -> Arc<dyn ExecutorChannel> {
+        Arc::new(self.clone())
+    }
+
+    fn spin(&mut self, _: SpinConditions) -> Vec<RclrsError> {
+        unimplemented!()
+    }
+
+    fn spin_async(
+        self: Box<Self>,
+        _: SpinConditions,
+    ) -> BoxFuture<'static, (Box<dyn ExecutorRuntime>, Vec<RclrsError>)> {
+        unimplemented!()
+    }
+}
+
+impl ExecutorChannel for WaitableCollector {
+    fn create_worker(&self, _: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
+        Arc::new(self.clone())
+    }
+
+    fn wake_all_wait_sets(&self) {}
+}
+
+impl WorkerChannel for WaitableCollector {
+    fn add_async_task(&self, _: BoxFuture<'static, ()>) {}
+
+    fn add_to_wait_set(&self, waitable: Waitable) {
+        let _ = self.waitables.send(waitable);
+    }
+
+    fn send_payload_task(&self, _: PayloadTask) {}
+
+    fn add_activity_listener(&self, _: WeakActivityListener) {}
 }

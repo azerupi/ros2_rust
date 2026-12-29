@@ -1,6 +1,8 @@
 use std::{any::Any, sync::MutexGuard};
 
-use crate::{log_error, rcl_bindings::*, InnerGuardConditionHandle, RclrsError, ToResult};
+use crate::{
+    log_error, rcl_bindings::*, InnerGuardConditionHandle, OnReadyHandle, RclrsError, ToResult,
+};
 
 /// This provides the public API for executing a waitable item.
 pub trait RclPrimitive: Send + Sync {
@@ -28,6 +30,25 @@ pub trait RclPrimitive: Send + Sync {
 
     /// Provide the handle for this primitive
     fn handle(&self) -> RclPrimitiveHandle<'_>;
+
+    /// Let the middleware call `on_ready` when something arrives for this primitive, so an
+    /// executor does not need a wait set to find out. The arguments are what became ready,
+    /// which can be passed to [`execute`][Self::execute], and the number of new items.
+    ///
+    /// `on_ready` runs on a thread of the middleware and must not block, use the primitive
+    /// or write to the log. It stays registered until the returned handle is dropped, and
+    /// only one can be registered at a time.
+    ///
+    /// This returns `None` for primitives that the middleware does not report, like timers
+    /// and guard conditions.
+    fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn OnReadyHandle>>, RclrsError> {
+        let _ = on_ready;
+
+        Ok(None)
+    }
 }
 
 /// Enum to describe the kind of an executable.
