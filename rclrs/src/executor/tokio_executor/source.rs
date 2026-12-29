@@ -138,9 +138,12 @@ impl Source {
 pub(super) enum SourceKind {
     /// Messages of a topic. If there is none, all credits that were seen are void,
     /// because the middleware may have replaced messages that were never taken.
+    ///
+    /// Async callbacks run one after the other, so that the history setting of the
+    /// subscription decides what happens if they are slow.
     Topic,
     /// Requests or responses. A take can fail although there is another one, so a
-    /// failure only uses up one credit.
+    /// failure only uses up one credit. Async callbacks run in parallel.
     Request,
     /// A point in time. One run handles everything that is due.
     Alarm,

@@ -13,9 +13,10 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
-    task::{Context, Waker},
+    task::{Context, Poll, Waker},
 };
 
+use futures::future::BoxFuture;
 use tokio::{
     sync::{
         mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
@@ -27,7 +28,7 @@ use tokio::{
 use super::{
     entity::{Entities, EntityCell, EntityState, RunningEntity},
     source::{Batch, Source, SourceKind},
-    spin::{ExecutorShared, Panic, PassTicket, Phase},
+    spin::{catch_unwind, poll_once, ExecutorShared, Panic, PassTicket, Phase},
 };
 use crate::{
     log_error, worker::run_activity_listeners, Execution, PayloadTask, RclPrimitiveKind, Waitable,
@@ -223,10 +224,15 @@ impl PumpShared {
         self.listeners.lock().unwrap().push(listener);
     }
 
-    /// Take part in a pass.
+    /// Take part in a pass. A pump that waits for an async callback does not, because
+    /// that callback may need something that only a later spin provides.
     pub(super) fn join_pass(&self, ticket: PassTicket) {
         let id = ticket.id;
         let mut pass = self.pass.lock().unwrap();
+        if pass.is_suspended {
+            return;
+        }
+
         pass.ticket = Some(ticket);
         let _ = self.mailbox.send(Message::PassEnd(id));
     }
@@ -249,12 +255,20 @@ impl PumpShared {
             ticket.finish(&self.executor);
         }
     }
+
+    fn set_suspended(&self, is_suspended: bool) {
+        self.pass.lock().unwrap().is_suspended = is_suspended;
+        if is_suspended {
+            self.finish_pass(None);
+        }
+    }
 }
 
 /// A pump's part in the current pass.
 #[derive(Default)]
 struct PassState {
     ticket: Option<PassTicket>,
+    is_suspended: bool,
 }
 
 /// What a pump finds in its mailbox.
@@ -290,7 +304,7 @@ impl Pump {
             match message {
                 Message::Ready(source) => {
                     if self.enter(Some(&source)).await {
-                        self.run_source(&source);
+                        self.run_source(&source).await;
                     }
                 }
                 Message::Task(task) => {
@@ -368,7 +382,7 @@ impl Pump {
     }
 
     /// Run one batch of a source and settle its credits.
-    fn run_source(&mut self, source: &Arc<Source>) {
+    async fn run_source(&mut self, source: &Arc<Source>) {
         let Some(cell) = source.cell.upgrade() else {
             return;
         };
@@ -378,33 +392,39 @@ impl Pump {
         };
 
         let mut batch = Batch::new(source);
-        self.run_batch(waitable, source, &cell, &mut batch);
+        let future = self.run_batch(waitable, source, &cell, &mut batch);
 
         if batch.did_work {
             self.mark_work();
         }
 
+        if let Some(future) = future {
+            self.wait_for_callback(future).await;
+        }
+
         source.settle(&batch);
     }
 
-    /// Take items and run the callback for each until the batch is over.
+    /// Take items and run the callback for each until the batch is over. Returns the
+    /// future of an async callback that has to finish before the next item is taken.
     fn run_batch(
         &mut self,
         waitable: Waitable,
         source: &Source,
         cell: &EntityCell,
         batch: &mut Batch,
-    ) {
+    ) -> Option<BoxFuture<'static, ()>> {
         // Puts the waitable back even if something in here panics.
         let mut waitable = RunningEntity {
             cell,
             waitable: Some(waitable),
         };
 
-        while let Some(entity) = &mut waitable.waitable {
+        loop {
+            let entity = waitable.waitable.as_mut()?;
             if !entity.in_use() {
                 batch.give_up();
-                return;
+                return None;
             }
 
             let payload = &mut *self.payload;
@@ -417,12 +437,12 @@ impl Pump {
                 Ok(Err(err)) => {
                     self.shared.executor.report_error(err);
                     batch.record_error();
-                    return;
+                    return None;
                 }
                 Err(panic) => {
                     self.shared.executor.report_panic(panic);
                     batch.record_panic();
-                    return;
+                    return None;
                 }
             };
 
@@ -432,6 +452,11 @@ impl Pump {
             }
 
             if let Execution::Pending(future) = execution {
+                if source.kind == SourceKind::Topic {
+                    return Some(future);
+                }
+
+                // One slow request must not hold up the next one.
                 self.shared.executor.spawn_callback(future);
             }
 
@@ -440,8 +465,30 @@ impl Pump {
                 || self.phase.has_changed().unwrap_or(true);
 
             if is_over {
-                return;
+                return None;
             }
+        }
+    }
+
+    /// Wait for the future of an async callback. Everything after the first poll is
+    /// like any other Tokio task, so it neither holds up the end of a spin nor needs
+    /// one to continue.
+    async fn wait_for_callback(&mut self, future: BoxFuture<'static, ()>) {
+        let mut future = catch_unwind(future);
+        let result = match poll_once(&mut future).await {
+            Poll::Ready(result) => result,
+            Poll::Pending => {
+                self.shared.set_suspended(true);
+                self.leave();
+                let result = future.await;
+                self.shared.set_suspended(false);
+
+                result
+            }
+        };
+
+        if let Err(panic) = result {
+            self.shared.executor.report_panic(panic);
         }
     }
 

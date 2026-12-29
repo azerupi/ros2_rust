@@ -6,6 +6,10 @@
 //! [`Worker`][crate::Worker] is one pump, and so is every entity that belongs directly
 //! to a node. Tokio decides which thread runs which pump.
 //!
+//! An async callback of a subscription finishes before the next message is taken, so the
+//! history setting of the subscription applies when it is slow. Async callbacks of services
+//! and actions run in a task of their own, so one slow request does not hold up the next.
+//!
 //! Callbacks only *start* while the executor is spinning, and none is running when spin
 //! returns. An async callback that is waiting for something at that moment continues like
 //! any other Tokio task, and so does everything that was started with

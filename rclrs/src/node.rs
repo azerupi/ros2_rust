@@ -1009,9 +1009,11 @@ impl NodeState {
     ///
     /// # Behavior
     ///
-    /// This callback may run in parallel with other callbacks. It may even run
-    /// multiple times simultaneously with different incoming messages. This
-    /// parallelism will depend on the executor that is being used.
+    /// This callback may run in parallel with other callbacks, depending on the
+    /// executor. The basic executor also starts it for the next message while an
+    /// earlier run is still waiting for something. The Tokio executor finishes one
+    /// message before it takes the next, so the history setting of the subscription
+    /// decides what happens to the messages that arrive in the meantime.
     ///
     /// The key advantage of an async subscription is that the callback can use
     /// `.await`, and other callbacks will be able to run concurrently without
