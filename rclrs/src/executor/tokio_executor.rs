@@ -1,18 +1,18 @@
-//! Executor on top of a Tokio runtime.
+//! Event-driven executor on top of a Tokio runtime.
 //!
-//! The work is spread over [pumps][pump]: Tokio tasks that each own a payload and run
-//! everything that uses it one at a time. Every [`Worker`][crate::Worker] is one pump, and
-//! so is every node. Tokio decides which thread runs which pump.
-//!
-//! This only runs tasks so far, not the callbacks of subscriptions and other primitives.
+//! The middleware tells this executor when something is ready, instead of the executor
+//! asking a wait set. The work is spread over [pumps][pump]: Tokio tasks that each own
+//! a payload and run the callbacks of their entities one at a time. Every
+//! [`Worker`][crate::Worker] is one pump, and so is every node. Tokio decides which
+//! thread runs which pump.
 //!
 //! Callbacks only *start* while the executor is spinning, and none is running when spin
-//! returns. Everything that was started with
-//! [`ExecutorCommands::run`][crate::ExecutorCommands::run] is an ordinary Tokio task, which
-//! also continues between two spins.
+//! returns. An async callback that is waiting for something at that moment continues like
+//! any other Tokio task, and so does everything that was started with
+//! [`ExecutorCommands::run`][crate::ExecutorCommands::run].
 //!
 //! If a callback panics, no other callback starts, and once the running ones are done
-//! the panic continues out of [`Executor::spin`].
+//! the panic continues out of [`Executor::spin`]. An error also ends the spin.
 
 mod pump;
 mod spin;
@@ -29,13 +29,13 @@ use spin::ExecutorShared;
 
 use super::Executor;
 use crate::{
-    log_error, Context, ExecutorChannel, ExecutorRuntime, ExecutorWorkerOptions, PayloadTask,
-    RclPrimitiveKind, RclrsError, SpinConditions, Waitable, WeakActivityListener, WorkerChannel,
+    Context, ExecutorChannel, ExecutorRuntime, ExecutorWorkerOptions, PayloadTask, RclrsError,
+    SpinConditions, Waitable, WeakActivityListener, WorkerChannel,
 };
 
 /// This trait allows [`Context`] to create an executor that is based on Tokio.
 pub trait CreateTokioExecutor {
-    /// Create an executor that runs workers in parallel, on a Tokio runtime
+    /// Create an event-driven executor that runs callbacks in parallel, on a Tokio runtime
     /// with one thread for each CPU core.
     fn create_tokio_executor(&self) -> Executor;
 }
@@ -140,12 +140,7 @@ impl WorkerChannel for TokioWorkerChannel {
     }
 
     fn add_to_wait_set(&self, new_entity: Waitable) {
-        if new_entity.kind() != RclPrimitiveKind::GuardCondition {
-            log_error!(
-                "rclrs.executor.tokio_executor",
-                "The Tokio executor cannot run the callbacks of primitives yet",
-            );
-        }
+        self.pump.add_entity(new_entity);
     }
 
     fn send_payload_task(&self, f: PayloadTask) {

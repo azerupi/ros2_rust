@@ -1,3 +1,5 @@
+#[cfg(feature = "tokio-executor")]
+use std::sync::Mutex;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc,
@@ -16,6 +18,8 @@ use crate::{
 pub struct Waitable {
     pub(super) primitive: Box<dyn RclPrimitive>,
     in_use: Arc<AtomicBool>,
+    #[cfg(feature = "tokio-executor")]
+    retire_hook: Arc<RetireHook>,
     index_in_wait_set: Option<usize>,
 }
 
@@ -26,14 +30,20 @@ impl Waitable {
         guard_condition: Option<Arc<GuardCondition>>,
     ) -> (Self, WaitableLifecycle) {
         let in_use = Arc::new(AtomicBool::new(true));
+        #[cfg(feature = "tokio-executor")]
+        let retire_hook = Arc::<RetireHook>::default();
         let waitable = Self {
             primitive,
             in_use: Arc::clone(&in_use),
+            #[cfg(feature = "tokio-executor")]
+            retire_hook: Arc::clone(&retire_hook),
             index_in_wait_set: None,
         };
 
         let lifecycle = WaitableLifecycle {
             in_use,
+            #[cfg(feature = "tokio-executor")]
+            retire_hook,
             guard_condition,
         };
         (waitable, lifecycle)
@@ -43,13 +53,48 @@ impl Waitable {
         self.index_in_wait_set.is_some()
     }
 
-    pub(super) fn in_use(&self) -> bool {
+    /// Whether this waitable is still in use (its owning entity has not been
+    /// dropped). Used by the wait set to drop finished entries, and by an
+    /// event-driven executor to know when to deregister.
+    pub(crate) fn in_use(&self) -> bool {
         self.in_use.load(Ordering::Relaxed)
     }
 
+    /// Register a push "on ready" callback for an event-driven executor.
+    /// Delegates to the wrapped primitive. See [`RclPrimitive::register_on_ready`].
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) fn register_on_ready(
+        &self,
+        on_ready: Box<dyn Fn(ReadyKind, usize) + Send + Sync>,
+    ) -> Result<Option<Box<dyn crate::OnReadyHandle>>, RclrsError> {
+        self.primitive.register_on_ready(on_ready)
+    }
+
+    /// The kind of primitive this waitable wraps, so an event-driven executor can
+    /// special-case composite primitives (action servers/clients).
     #[cfg(feature = "tokio-executor")]
     pub(crate) fn kind(&self) -> RclPrimitiveKind {
         self.primitive.kind()
+    }
+
+    /// Execute the wrapped primitive once for an event-driven executor, see
+    /// [`RclPrimitive::try_execute`].
+    ///
+    /// SAFETY: The payload must have the type that the wrapped primitive expects.
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn std::any::Any,
+    ) -> Result<crate::Execution, RclrsError> {
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.primitive.try_execute(ready, payload) }
+    }
+
+    /// Used by an event-driven executor to learn when the owning entity is dropped.
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) fn retire_hook(&self) -> Arc<RetireHook> {
+        Arc::clone(&self.retire_hook)
     }
 
     pub(super) fn is_ready(&self, wait_set: &rcl_wait_set_t) -> Option<ReadyKind> {
@@ -194,16 +239,62 @@ impl Waitable {
 #[must_use = "If you do not hold onto the WaiterLifecycle, then its Waiter will be immediately dropped"]
 pub struct WaitableLifecycle {
     in_use: Arc<AtomicBool>,
+    #[cfg(feature = "tokio-executor")]
+    retire_hook: Arc<RetireHook>,
     guard_condition: Option<Arc<GuardCondition>>,
 }
 
 impl Drop for WaitableLifecycle {
     fn drop(&mut self) {
         self.in_use.store(false, Ordering::Release);
+        #[cfg(feature = "tokio-executor")]
+        self.retire_hook.run();
         if let Some(guard_condition) = &self.guard_condition {
             guard_condition.trigger().ok();
         }
     }
+}
+
+/// Runs a function when a [`WaitableLifecycle`] is dropped, on the thread that drops it.
+#[cfg(feature = "tokio-executor")]
+#[derive(Default)]
+pub(crate) struct RetireHook {
+    state: Mutex<RetireHookState>,
+}
+
+#[cfg(feature = "tokio-executor")]
+impl RetireHook {
+    /// Set the function. If the lifecycle is already gone, it runs right away.
+    pub(crate) fn set(&self, hook: Box<dyn FnOnce() + Send>) {
+        {
+            let mut state = self.state.lock().unwrap();
+            if !state.is_retired {
+                state.hook = Some(hook);
+                return;
+            }
+        }
+
+        hook();
+    }
+
+    fn run(&self) {
+        let hook = {
+            let mut state = self.state.lock().unwrap();
+            state.is_retired = true;
+            state.hook.take()
+        };
+
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
+#[cfg(feature = "tokio-executor")]
+#[derive(Default)]
+struct RetireHookState {
+    hook: Option<Box<dyn FnOnce() + Send>>,
+    is_retired: bool,
 }
 
 /// Count the number of rcl primitives in the wait set.

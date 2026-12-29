@@ -8,13 +8,21 @@
 
 use std::{
     any::Any,
+    future::Future,
+    panic::AssertUnwindSafe,
+    pin::Pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    task::Poll,
     time::{Duration, Instant},
 };
 
+use futures::{
+    future::{BoxFuture, CatchUnwind},
+    FutureExt,
+};
 use tokio::{
     runtime::Handle,
     sync::{watch, Notify},
@@ -31,12 +39,12 @@ pub(super) type Panic = Box<dyn Any + Send>;
 
 /// State shared by the executor, its channels and all of its pumps.
 pub(super) struct ExecutorShared {
-    /// Where the pumps run.
+    /// Where the pumps and all async callbacks run.
     handle: Handle,
 
     phase: watch::Sender<Phase>,
 
-    /// How many pumps are running user code right now.
+    /// How many pumps and spawned callbacks are running user code right now.
     active: AtomicUsize,
 
     /// Set while the controller waits for `active` to reach zero.
@@ -195,6 +203,12 @@ impl ExecutorShared {
         }
     }
 
+    /// Report an error, which ends the spin that is running or the next one.
+    pub(super) fn report_error(&self, error: RclrsError) {
+        self.outcome.lock().unwrap().errors.push(error);
+        self.fail();
+    }
+
     /// Report a panic of a callback. The first one of a spin continues on the thread
     /// that called spin, once no other callback is running.
     pub(super) fn report_panic(&self, panic: Panic) {
@@ -234,6 +248,30 @@ impl ExecutorShared {
 
         std::mem::take(&mut *outcome)
     }
+
+    /// Run the future of an async callback in its own task. The caller has to be
+    /// active, which carries over to the first poll of the future.
+    pub(super) fn spawn_callback(self: &Arc<Self>, future: BoxFuture<'static, ()>) {
+        let active = ActiveGuard::new(self);
+        let shared = Arc::clone(self);
+        self.handle.spawn(async move {
+            let active = active;
+            let mut future = catch_unwind(future);
+            if let Poll::Ready(result) = poll_once(&mut future).await {
+                // Report this while still active, so that the current spin waits for it.
+                if let Err(panic) = result {
+                    shared.report_panic(panic);
+                }
+
+                return;
+            }
+
+            drop(active);
+            if let Err(panic) = future.await {
+                shared.report_panic(panic);
+            }
+        });
+    }
 }
 
 /// What the pumps are allowed to do.
@@ -243,6 +281,23 @@ pub(super) enum Phase {
     Paused,
     /// Everything may run.
     Running,
+}
+
+/// Counts as running user code until it is dropped.
+struct ActiveGuard(Arc<ExecutorShared>);
+
+impl ActiveGuard {
+    fn new(shared: &Arc<ExecutorShared>) -> Self {
+        shared.enter();
+
+        Self(Arc::clone(shared))
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
 }
 
 /// What a spin leaves behind.
@@ -297,4 +352,18 @@ impl StopConditions {
 enum StopReason {
     Finished,
     Timeout,
+}
+
+/// The future of a callback that turns a panic into a value.
+type CallbackFuture = CatchUnwind<AssertUnwindSafe<BoxFuture<'static, ()>>>;
+
+fn catch_unwind(future: BoxFuture<'static, ()>) -> CallbackFuture {
+    AssertUnwindSafe(future).catch_unwind()
+}
+
+/// Poll a future exactly once.
+async fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
+    let mut future = Pin::new(future);
+
+    std::future::poll_fn(|cx| Poll::Ready(future.as_mut().poll(cx))).await
 }

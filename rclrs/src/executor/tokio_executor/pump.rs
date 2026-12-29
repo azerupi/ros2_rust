@@ -1,31 +1,59 @@
-//! A pump is a Tokio task that owns a payload and runs everything that uses it, one after
-//! the other. So the payload of a [`Worker`][crate::Worker] needs no lock.
+//! A pump is a Tokio task that owns a payload and a set of entities, and runs their
+//! callbacks one at a time. So the payload of a [`Worker`][crate::Worker] needs no lock.
+//!
+//! ## Readiness
+//!
+//! Each part of an entity that can become ready is a [`Source`] with a count of
+//! credits, one for each event that was reported but not yet handled. A source is in
+//! the mailbox of its pump exactly while it has credits:
+//!
+//! - Whoever raises the credits from zero puts it there. Everyone else only adds.
+//! - The credits stay in place while a batch runs. Afterwards the pump subtracts what
+//!   it used, and if some remain it puts the source back at the end of the mailbox.
+//!
+//! So memory depends on the number of entities and not on the number of messages, a
+//! burst causes a single wake, and no event can get lost between the two sides.
 
 use std::{
     any::Any,
+    collections::HashMap,
     future::Future,
     panic::AssertUnwindSafe,
     pin::pin,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
     task::{Context, Waker},
 };
 
 use tokio::{
     sync::{
         mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
-        watch,
+        watch, Notify,
     },
     task::unconstrained,
 };
 
 use super::spin::{ExecutorShared, Panic, Phase};
-use crate::{worker::run_activity_listeners, PayloadTask, WeakActivityListener};
+use crate::{
+    log_error, worker::run_activity_listeners, Execution, OnReadyHandle, PayloadTask,
+    RclPrimitiveKind, ReadyKind, Waitable, WeakActivityListener,
+};
+
+/// How many callbacks one source may run before the others get a turn.
+const MAX_BATCH: usize = 64;
 
 /// The part of a pump that others can access.
 pub(super) struct PumpShared {
     executor: Arc<ExecutorShared>,
     mailbox: UnboundedSender<Message>,
+    entities: Mutex<Entities>,
     listeners: Mutex<Vec<WeakActivityListener>>,
+
+    /// Wakes a pump that waits for its turn while it holds a message, because it does not
+    /// look at its mailbox then.
+    finish: Notify,
 }
 
 impl PumpShared {
@@ -35,7 +63,9 @@ impl PumpShared {
         let shared = Arc::new(Self {
             executor: Arc::clone(executor),
             mailbox,
+            entities: Mutex::default(),
             listeners: Mutex::default(),
+            finish: Notify::new(),
         });
 
         let pump = Pump {
@@ -54,9 +84,104 @@ impl PumpShared {
         &self.executor
     }
 
-    /// Announce that nothing will be sent anymore. The pump finishes once it is done.
+    /// Hand an entity to this pump and connect it to the middleware.
+    pub(super) fn add_entity(self: &Arc<Self>, waitable: Waitable) {
+        let kind = waitable.kind();
+        let retire_hook = waitable.retire_hook();
+        let cell = Arc::new(EntityCell {
+            id: self.entities.lock().unwrap().next_id(),
+            pump: Arc::downgrade(self),
+            state: Mutex::new(EntityState::Running),
+            on_ready: Mutex::default(),
+        });
+
+        let sources: Vec<_> = Source::kinds(kind)
+            .iter()
+            .map(|(ready, kind)| Arc::new(Source::new(*ready, *kind, &cell, self)))
+            .collect();
+
+        let registration = {
+            let sources = sources.clone();
+            waitable.register_on_ready(Box::new(move |ready, count| {
+                if let Some(source) = sources.iter().find(|source| source.ready == ready) {
+                    source.signal(count.max(1));
+                }
+            }))
+        };
+
+        let on_ready = registration.unwrap_or_else(|err| {
+            self.executor.report_error(err);
+            None
+        });
+        let is_connected = on_ready.is_some();
+
+        // The middleware cannot tell when a guard condition is triggered. The ones that wake
+        // up a wait set are not needed here. The one that reports changes of the graph would
+        // be, but everyone who waits for such a change also checks for it periodically.
+        if !is_connected && kind != RclPrimitiveKind::GuardCondition {
+            log_error!(
+                "rclrs.executor.tokio_executor",
+                "The Tokio executor cannot find out when a primitive is ready, so it will \
+                never run it",
+            );
+        }
+
+        *cell.on_ready.lock().unwrap() = on_ready;
+        *cell.state.lock().unwrap() = EntityState::Idle(waitable);
+
+        if !self.entities.lock().unwrap().insert(&cell) {
+            // The pump is gone because the executor is.
+            cell.retire();
+            return;
+        }
+
+        // From here on the entity can disappear at any time.
+        let weak_cell = Arc::downgrade(&cell);
+        retire_hook.set(Box::new(move || {
+            if let Some(cell) = weak_cell.upgrade() {
+                cell.retire();
+            }
+        }));
+
+        if is_connected {
+            // These sources start with one credit that nobody has queued yet. It makes
+            // the pump look for samples that arrived before the callback was set.
+            for source in &sources {
+                source.enqueue();
+            }
+        }
+    }
+
+    /// Announce that no more entities will be added. The pump finishes once it has
+    /// none left.
     pub(super) fn seal(&self) {
+        let is_finished = {
+            let mut entities = self.entities.lock().unwrap();
+            entities.is_sealed = true;
+            entities.is_finished()
+        };
+
+        if is_finished {
+            self.wake_to_finish();
+        }
+    }
+
+    fn remove_entity(&self, id: u64) {
+        let (cell, is_finished) = {
+            let mut entities = self.entities.lock().unwrap();
+            (entities.cells.remove(&id), entities.is_finished())
+        };
+        drop(cell);
+
+        if is_finished {
+            self.wake_to_finish();
+        }
+    }
+
+    /// Make the pump check whether it should finish.
+    fn wake_to_finish(&self) {
         let _ = self.mailbox.send(Message::Finish);
+        self.finish.notify_one();
     }
 
     pub(super) fn send_task(&self, task: PayloadTask) {
@@ -70,9 +195,11 @@ impl PumpShared {
 
 /// What a pump finds in its mailbox.
 enum Message {
+    /// This source has credits.
+    Ready(Arc<Source>),
     /// Run this with the payload.
     Task(PayloadTask),
-    /// There will be no more messages.
+    /// Check whether the pump should finish.
     Finish,
 }
 
@@ -92,29 +219,46 @@ impl Pump {
         // Tokio makes this give way to other tasks if there is always a message.
         while let Some(message) = self.mailbox.recv().await {
             match message {
-                Message::Task(task) => {
-                    self.enter().await;
-                    self.run_task(task);
-                    self.leave();
+                Message::Ready(source) => {
+                    if self.enter(Some(&source)).await {
+                        self.run_source(&source);
+                    }
                 }
-                Message::Finish => return,
+                Message::Task(task) => {
+                    if self.enter(None).await {
+                        self.run_task(task);
+                    }
+                }
+                Message::Finish => {
+                    if self.shared.entities.lock().unwrap().is_finished() {
+                        return;
+                    }
+                }
             }
+            self.leave();
         }
     }
 
-    /// Wait until this pump may run a callback, and count it as active.
-    async fn enter(&mut self) {
+    /// Wait until this pump may run a callback, and count it as active. This returns
+    /// `false` if the entity of `source` is dropped in the meantime.
+    async fn enter(&mut self, source: Option<&Source>) -> bool {
         loop {
             // This has to come before reading the phase. See the docs of `spin`.
             self.shared.executor.enter();
             self.is_active = true;
             if *self.phase.borrow_and_update() == Phase::Running {
-                return;
+                return true;
             }
 
             self.leave();
-            // This only fails without an executor, and then the runtime drops this task.
-            let _ = self.phase.changed().await;
+            if source.is_some_and(Source::is_retired) {
+                return false;
+            }
+
+            tokio::select! {
+                _ = self.phase.changed() => {}
+                _ = self.shared.finish.notified() => {}
+            }
         }
     }
 
@@ -134,6 +278,84 @@ impl Pump {
         self.shared.executor.mark_work();
     }
 
+    /// Run one batch of a source and settle its credits.
+    fn run_source(&mut self, source: &Arc<Source>) {
+        let Some(cell) = source.cell.upgrade() else {
+            return;
+        };
+
+        let Some(waitable) = cell.take() else {
+            return;
+        };
+
+        let mut batch = Batch::new(source);
+        self.run_batch(waitable, source, &cell, &mut batch);
+
+        if batch.did_work {
+            self.shared.executor.mark_work();
+        }
+
+        source.settle(&batch);
+    }
+
+    /// Take items and run the callback for each until the batch is over.
+    fn run_batch(
+        &mut self,
+        waitable: Waitable,
+        source: &Source,
+        cell: &EntityCell,
+        batch: &mut Batch,
+    ) {
+        // Puts the waitable back even if something in here panics.
+        let mut waitable = RunningEntity {
+            cell,
+            waitable: Some(waitable),
+        };
+
+        while let Some(entity) = &mut waitable.waitable {
+            if !entity.in_use() {
+                batch.give_up();
+                return;
+            }
+
+            let payload = &mut *self.payload;
+            // SAFETY: The entity was created for this pump, whose payload has the type
+            // that the entity expects.
+            let result = catch(|| unsafe { entity.try_execute(source.ready, payload) });
+
+            let execution = match result {
+                Ok(Ok(execution)) => execution,
+                Ok(Err(err)) => {
+                    self.shared.executor.report_error(err);
+                    batch.record_error();
+                    return;
+                }
+                Err(panic) => {
+                    self.shared.executor.report_panic(panic);
+                    batch.record_panic();
+                    return;
+                }
+            };
+
+            batch.record(&execution);
+            if !matches!(execution, Execution::NoWork) {
+                self.run_listeners();
+            }
+
+            if let Execution::Pending(future) = execution {
+                self.shared.executor.spawn_callback(future);
+            }
+
+            let is_over = !batch.may_continue()
+                || batch.taken >= MAX_BATCH
+                || self.phase.has_changed().unwrap_or(true);
+
+            if is_over {
+                return;
+            }
+        }
+    }
+
     fn run_listeners(&mut self) {
         let listeners = &self.shared.listeners;
         let payload = &mut *self.payload;
@@ -145,6 +367,11 @@ impl Pump {
 
 impl Drop for Pump {
     fn drop(&mut self) {
+        let cells = self.shared.entities.lock().unwrap().close();
+        for cell in cells {
+            cell.retire();
+        }
+
         self.leave();
         close_and_drain(&mut self.mailbox);
     }
@@ -169,5 +396,335 @@ pub(super) fn close_and_drain<T>(receiver: &mut UnboundedReceiver<T>) {
     while drain.as_mut().poll(&mut context).is_pending() {
         // Another thread is about to finish sending.
         std::thread::yield_now();
+    }
+}
+
+/// The entities of a pump.
+#[derive(Default)]
+struct Entities {
+    cells: HashMap<u64, Arc<EntityCell>>,
+    last_id: u64,
+    /// No more entities will be added by the channel.
+    is_sealed: bool,
+    /// The pump is gone.
+    is_closed: bool,
+}
+
+impl Entities {
+    fn next_id(&mut self) -> u64 {
+        self.last_id += 1;
+
+        self.last_id
+    }
+
+    /// Returns `false` if the pump is gone.
+    fn insert(&mut self, cell: &Arc<EntityCell>) -> bool {
+        if !self.is_closed {
+            self.cells.insert(cell.id, Arc::clone(cell));
+        }
+
+        !self.is_closed
+    }
+
+    fn is_finished(&self) -> bool {
+        self.is_sealed && self.cells.is_empty()
+    }
+
+    fn close(&mut self) -> Vec<Arc<EntityCell>> {
+        self.is_closed = true;
+
+        self.cells.drain().map(|(_, cell)| cell).collect()
+    }
+}
+
+/// An entity that belongs to a pump.
+///
+/// The user can drop the entity from any thread. The thread that does so also cleans
+/// up here, instead of leaving that to a pump that may not run for a long time. Only
+/// if a callback of the entity is running at that moment, the pump finishes the job
+/// when it returns.
+pub(super) struct EntityCell {
+    id: u64,
+    pump: Weak<PumpShared>,
+    state: Mutex<EntityState>,
+    /// Keeps the callback of the middleware registered.
+    on_ready: Mutex<Option<Box<dyn OnReadyHandle>>>,
+}
+
+impl EntityCell {
+    /// Take the entity out to run it.
+    fn take(&self) -> Option<Waitable> {
+        let mut state = self.state.lock().unwrap();
+        match std::mem::replace(&mut *state, EntityState::Running) {
+            EntityState::Idle(waitable) => Some(waitable),
+            other => {
+                *state = other;
+                None
+            }
+        }
+    }
+
+    fn put_back(&self, waitable: Waitable) {
+        let mut state = self.state.lock().unwrap();
+        if matches!(*state, EntityState::Running) {
+            *state = EntityState::Idle(waitable);
+        } else {
+            // It was retired while it ran. Drop it without the lock.
+            drop(state);
+            drop(waitable);
+        }
+    }
+
+    /// Stop everything that could make this entity ready and drop it.
+    fn retire(&self) {
+        let on_ready = self.on_ready.lock().unwrap().take();
+        drop(on_ready);
+
+        let state = {
+            let mut state = self.state.lock().unwrap();
+            std::mem::replace(&mut *state, EntityState::Retired)
+        };
+        drop(state);
+
+        if let Some(pump) = self.pump.upgrade() {
+            pump.remove_entity(self.id);
+        }
+    }
+}
+
+enum EntityState {
+    /// Nothing is running.
+    Idle(Waitable),
+    /// The pump has taken the entity, or it is still being set up.
+    Running,
+    /// The user dropped the entity.
+    Retired,
+}
+
+/// An entity whose callback may be running. Goes back into its cell when dropped.
+struct RunningEntity<'a> {
+    cell: &'a EntityCell,
+    waitable: Option<Waitable>,
+}
+
+impl Drop for RunningEntity<'_> {
+    fn drop(&mut self) {
+        if let Some(waitable) = self.waitable.take() {
+            self.cell.put_back(waitable);
+        }
+    }
+}
+
+/// A part of an entity that can become ready on its own. See the module docs.
+pub(super) struct Source {
+    ready: ReadyKind,
+    kind: SourceKind,
+    credits: AtomicUsize,
+
+    /// Whether the pump still has to look for samples from before the registration.
+    /// Only the pump uses this.
+    is_probing: AtomicBool,
+
+    cell: Weak<EntityCell>,
+    pump: Arc<PumpShared>,
+}
+
+impl Source {
+    fn new(
+        ready: ReadyKind,
+        kind: SourceKind,
+        cell: &Arc<EntityCell>,
+        pump: &Arc<PumpShared>,
+    ) -> Self {
+        Self {
+            ready,
+            kind,
+            credits: AtomicUsize::new(1),
+            is_probing: AtomicBool::new(true),
+            cell: Arc::downgrade(cell),
+            pump: Arc::clone(pump),
+        }
+    }
+
+    /// The sources that a primitive consists of.
+    fn kinds(kind: RclPrimitiveKind) -> &'static [(ReadyKind, SourceKind)] {
+        match kind {
+            RclPrimitiveKind::Subscription => &[(ReadyKind::Basic, SourceKind::Topic)],
+            RclPrimitiveKind::Client | RclPrimitiveKind::Service | RclPrimitiveKind::Event => {
+                &[(ReadyKind::Basic, SourceKind::Request)]
+            }
+            _ => &[],
+        }
+    }
+
+    /// Report new events. The middleware calls this while it holds its own locks, so
+    /// this must not take a lock of rclrs, run user code or drop an entity.
+    pub(super) fn signal(self: &Arc<Self>, count: usize) {
+        if self.credits.fetch_add(count, Ordering::AcqRel) == 0 {
+            self.enqueue();
+        }
+    }
+
+    /// Whether the user dropped the entity.
+    fn is_retired(&self) -> bool {
+        self.cell
+            .upgrade()
+            .is_none_or(|cell| matches!(*cell.state.lock().unwrap(), EntityState::Retired))
+    }
+
+    fn enqueue(self: &Arc<Self>) {
+        let _ = self.pump.mailbox.send(Message::Ready(Arc::clone(self)));
+    }
+
+    /// Give up the credits that a batch used, and queue the source again if it has some
+    /// left.
+    fn settle(self: &Arc<Self>, batch: &Batch) {
+        self.is_probing.store(batch.is_probing, Ordering::Relaxed);
+        let used = batch.used_credits();
+        let before = self.credits.fetch_sub(used, Ordering::AcqRel);
+        if before > used {
+            self.enqueue();
+        }
+    }
+}
+
+/// How the credits of a source relate to what there is to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SourceKind {
+    /// Messages of a topic. If there is none, all credits that were seen are void,
+    /// because the middleware may have replaced messages that were never taken.
+    Topic,
+    /// Requests or responses. A take can fail although there is another one, so a
+    /// failure only uses up one credit.
+    Request,
+}
+
+/// Counts what happens to the credits of a source while the pump runs it.
+#[derive(Debug)]
+struct Batch {
+    kind: SourceKind,
+    /// The credits at the start.
+    seen: usize,
+    used: usize,
+    /// How many times something was executed, including without success.
+    taken: usize,
+    is_probing: bool,
+    did_work: bool,
+}
+
+impl Batch {
+    fn new(source: &Source) -> Self {
+        Self {
+            kind: source.kind,
+            seen: source.credits.load(Ordering::Acquire),
+            used: 0,
+            taken: 0,
+            is_probing: source.is_probing.load(Ordering::Relaxed),
+            did_work: false,
+        }
+    }
+
+    fn record(&mut self, execution: &Execution) {
+        self.taken += 1;
+        self.used += 1;
+
+        match execution {
+            Execution::NoWork => {
+                self.is_probing = false;
+                if self.kind == SourceKind::Topic {
+                    self.used = self.seen;
+                }
+            }
+            Execution::Ran | Execution::Pending(_) => {
+                self.did_work = true;
+            }
+            Execution::Unknown => {
+                // Without knowing when it is empty there is no way to probe.
+                self.did_work = true;
+                self.is_probing = false;
+            }
+        }
+    }
+
+    /// Record a callback that panicked. It did take its item, so a probe goes on.
+    fn record_panic(&mut self) {
+        self.taken += 1;
+        self.used += 1;
+        self.did_work = true;
+    }
+
+    /// Record an error. The next attempt may fail in the same way, so this ends a probe
+    /// instead of reporting the same error forever.
+    fn record_error(&mut self) {
+        self.record_panic();
+        self.is_probing = false;
+    }
+
+    /// The entity is being dropped, so nothing will ever be taken from it again.
+    fn give_up(&mut self) {
+        self.used = self.seen;
+        self.is_probing = false;
+    }
+
+    /// Whether there may be more to take.
+    fn may_continue(&self) -> bool {
+        self.is_probing || self.used < self.seen
+    }
+
+    /// How many credits to give up. This is never more than what was seen, or the
+    /// counter would wrap. A probe that is not finished keeps one.
+    fn used_credits(&self) -> usize {
+        let limit = self.seen - usize::from(self.is_probing);
+
+        self.used.min(limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Execution::{NoWork, Ran, Unknown};
+    use SourceKind::{Request, Topic};
+
+    #[test]
+    fn batches_settle_their_credits() {
+        // The kind, the credits at the start, whether it probes, what happens, whether there
+        // may be more afterwards, and the credits that were used.
+        let cases: [(_, _, _, &[Execution], _, _); 9] = [
+            // Each item uses one credit.
+            (Topic, 3, false, &[Ran], true, 1),
+            (Topic, 3, false, &[Ran, Ran, Ran], false, 3),
+            // The middleware may have replaced messages, so an empty topic voids all credits.
+            (Topic, 5, false, &[Ran, NoWork], false, 5),
+            // A failed take of a request does not say anything about the others.
+            (Request, 2, false, &[NoWork], true, 1),
+            // A probe goes on until nothing is left. It keeps its credit until then, and it
+            // never uses more credits than it saw.
+            (Topic, 1, true, &[Ran, Ran, Ran], true, 0),
+            (Topic, 1, true, &[Ran, Ran, NoWork], false, 1),
+            (Request, 1, true, &[Ran, Ran, NoWork], false, 1),
+            // Primitives that do not report what they did cannot be probed.
+            (Topic, 1, true, &[Unknown], false, 1),
+            (Topic, 2, true, &[Unknown], true, 1),
+        ];
+
+        for (i, (kind, seen, is_probing, executions, may_continue, used)) in
+            cases.into_iter().enumerate()
+        {
+            let mut batch = Batch {
+                kind,
+                seen,
+                used: 0,
+                taken: 0,
+                is_probing,
+                did_work: false,
+            };
+            for execution in executions {
+                batch.record(execution);
+            }
+
+            assert_eq!(batch.may_continue(), may_continue, "case {i}");
+            assert_eq!(batch.used_credits(), used, "case {i}");
+        }
     }
 }
