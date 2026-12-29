@@ -920,7 +920,7 @@ impl NodeState {
         callback: F,
     ) -> Result<DynamicSubscription, RclrsError>
     where
-        F: Fn(DynamicMessage, MessageInfo) + Send + Sync + 'static,
+        F: FnMut(DynamicMessage, MessageInfo) + Send + 'static,
     {
         DynamicSubscriptionState::<Node>::create(
             topic_type,

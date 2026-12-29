@@ -811,17 +811,27 @@ mod tests {
         let _regular = node
             .create_subscription("count_messages", move |_: msg::Empty| regular())
             .unwrap();
+        let mut dynamic = count(Arc::clone(&client));
+        let _dynamic = node
+            .create_dynamic_subscription(
+                "test_msgs/msg/Empty".try_into().unwrap(),
+                "count_messages",
+                move |_, _| dynamic(),
+            )
+            .unwrap();
 
         let publisher = node.create_publisher("count_messages").unwrap();
         let done = executor.commands().run(async move {
             client.notify_on_service_ready().await.unwrap();
-            while publisher.get_subscription_count().unwrap() < 1 {
+            while publisher.get_subscription_count().unwrap() < 2 {
                 thread::sleep(Duration::from_millis(1));
             }
 
             for expected in 1..=2 {
                 publisher.publish(msg::Empty::default()).unwrap();
-                assert_eq!(calls.next().await, Some(expected));
+                for _ in 0..2 {
+                    assert_eq!(calls.next().await, Some(expected));
+                }
             }
         });
         let options = SpinOptions::new().timeout(Duration::from_secs(10));
