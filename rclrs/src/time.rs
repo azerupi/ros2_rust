@@ -43,8 +43,9 @@ impl Time {
     /// Convenience function for converting time into a (sec, nanosec) representation
     /// which is commonly used in the ROS ecosystem.
     pub fn to_sec_nanosec(&self) -> Result<(i32, u32), TryFromIntError> {
-        let sec = self.nsec / 1_000_000_000;
-        let nanosec = self.nsec % 1_000_000_000;
+        // Round down, so that the nanoseconds are positive for times before the epoch as well.
+        let sec = self.nsec.div_euclid(1_000_000_000);
+        let nanosec = self.nsec.rem_euclid(1_000_000_000);
 
         Ok((sec.try_into()?, nanosec.try_into()?))
     }
@@ -129,5 +130,20 @@ mod tests {
         let msg = time.to_ros_msg().unwrap();
         assert_eq!(msg.nanosec, 100);
         assert_eq!(msg.sec, 1);
+    }
+
+    #[test]
+    fn times_before_the_epoch_can_be_converted() {
+        let clock = Clock::system().now().clock;
+        // The nanoseconds of a message count forward, also if the seconds are negative.
+        for (nsec, expected) in [
+            (0, (0, 0)),
+            (-1, (-1, 999_999_999)),
+            (-1_000_000_000, (-1, 0)),
+            (-1_500_000_000, (-2, 500_000_000)),
+        ] {
+            let clock = clock.clone();
+            assert_eq!(Time { nsec, clock }.to_sec_nanosec(), Ok(expected));
+        }
     }
 }
