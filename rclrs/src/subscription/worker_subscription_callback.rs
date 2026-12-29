@@ -1,8 +1,7 @@
 use rosidl_runtime_rs::Message;
 
 use crate::{
-    subscription::SubscriptionHandle, MessageInfo, RclrsError, RclrsErrorFilter,
-    ReadOnlyLoanedMessage,
+    subscription::SubscriptionHandle, Execution, MessageInfo, RclrsError, ReadOnlyLoanedMessage,
 };
 
 use std::{any::Any, sync::Arc};
@@ -35,7 +34,7 @@ impl<T: Message, Payload: 'static> WorkerSubscriptionCallback<T, Payload> {
         &mut self,
         handle: &Arc<SubscriptionHandle>,
         any_payload: &mut dyn Any,
-    ) -> Result<(), RclrsError> {
+    ) -> Result<Execution, RclrsError> {
         let Some(payload) = any_payload.downcast_mut::<Payload>() else {
             return Err(RclrsError::InvalidPayload {
                 expected: std::any::TypeId::of::<Payload>(),
@@ -70,9 +69,10 @@ impl<T: Message, Payload: 'static> WorkerSubscriptionCallback<T, Payload> {
                     cb(payload, msg, msg_info);
                 }
             }
-            Ok(())
+
+            Ok(Execution::Ran)
         };
 
-        evalute().take_failed_ok()
+        Execution::from_take(evalute())
     }
 }

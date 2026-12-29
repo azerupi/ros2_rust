@@ -13,10 +13,10 @@ use super::{
     MessageStructure, MessageTypeName,
 };
 use crate::{
-    rcl_bindings::*, MessageInfo, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle,
-    RclPrimitiveKind, RclrsError, RclrsErrorFilter, ReadyKind, SubscriptionHandle,
-    SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    error::TakeFailedAsNone, rcl_bindings::*, CallbackSlot, Execution, MessageInfo, Node,
+    NodeHandle, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
+    SubscriptionHandle, SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope,
+    Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 /// Struct for receiving messages whose type is not known at compile time.
@@ -47,17 +47,19 @@ pub type WorkerDynamicSubscription<Payload> = Arc<DynamicSubscriptionState<Worke
 
 struct DynamicSubscriptionExecutable<Payload> {
     handle: Arc<SubscriptionHandle>,
-    callback: Arc<Mutex<DynamicSubscriptionCallback<Payload>>>,
+    callback: Arc<CallbackSlot<DynamicSubscriptionCallback<Payload>>>,
     commands: Arc<WorkerCommands>,
     metadata: Arc<DynamicMessageMetadata>,
+    /// See the field of the same name in `ServiceExecutable`.
+    is_node_callback: bool,
 }
 
 pub(crate) struct NodeDynamicSubscriptionCallback(
-    Box<dyn Fn(DynamicMessage, MessageInfo) + Send + Sync>,
+    Box<dyn FnMut(DynamicMessage, MessageInfo) + Send>,
 );
 
 impl NodeDynamicSubscriptionCallback {
-    pub(crate) fn new(f: impl Fn(DynamicMessage, MessageInfo) + Send + Sync + 'static) -> Self {
+    pub(crate) fn new(f: impl FnMut(DynamicMessage, MessageInfo) + Send + 'static) -> Self {
         NodeDynamicSubscriptionCallback(Box::new(f))
     }
 }
@@ -86,24 +88,11 @@ impl<Payload> WorkerDynamicSubscriptionCallback<Payload> {
     }
 }
 
-impl Deref for NodeDynamicSubscriptionCallback {
-    type Target = Box<dyn Fn(DynamicMessage, MessageInfo) + 'static + Send + Sync>;
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
-}
-
 impl Deref for NodeAsyncDynamicSubscriptionCallback {
     type Target =
         Box<dyn FnMut(DynamicMessage, MessageInfo) -> BoxFuture<'static, ()> + Send + Sync>;
     fn deref(&self) -> &Self::Target {
         &self.0
-    }
-}
-
-impl DerefMut for NodeDynamicSubscriptionCallback {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.0
     }
 }
 
@@ -127,29 +116,23 @@ impl<Payload> DerefMut for WorkerDynamicSubscriptionCallback<Payload> {
 }
 
 pub(crate) enum DynamicSubscriptionCallback<Payload> {
-    /// A callback with the message and the message info as arguments.
-    Node(NodeAsyncDynamicSubscriptionCallback),
+    /// A synchronous callback with the message and the message info as arguments.
+    Node(NodeDynamicSubscriptionCallback),
+    /// An async callback with the message and the message info as arguments.
+    NodeAsync(NodeAsyncDynamicSubscriptionCallback),
     /// A callback with the payload, message, and the message info as arguments.
     Worker(WorkerDynamicSubscriptionCallback<Payload>),
 }
 
 impl From<NodeDynamicSubscriptionCallback> for DynamicSubscriptionCallback<()> {
     fn from(value: NodeDynamicSubscriptionCallback) -> Self {
-        let func = Arc::new(value);
-        DynamicSubscriptionCallback::Node(NodeAsyncDynamicSubscriptionCallback(Box::new(
-            move |message, info| {
-                let f = Arc::clone(&func);
-                Box::pin(async move {
-                    f(message, info);
-                })
-            },
-        )))
+        DynamicSubscriptionCallback::Node(value)
     }
 }
 
 impl From<NodeAsyncDynamicSubscriptionCallback> for DynamicSubscriptionCallback<()> {
     fn from(value: NodeAsyncDynamicSubscriptionCallback) -> Self {
-        DynamicSubscriptionCallback::Node(value)
+        DynamicSubscriptionCallback::NodeAsync(value)
     }
 }
 
@@ -166,8 +149,7 @@ impl<Payload: 'static> DynamicSubscriptionCallback<Payload> {
         &mut self,
         executable: &DynamicSubscriptionExecutable<Payload>,
         any_payload: &mut dyn Any,
-        commands: &WorkerCommands,
-    ) -> Result<(), RclrsError> {
+    ) -> Result<Execution, RclrsError> {
         let Some(payload) = any_payload.downcast_mut::<Payload>() else {
             return Err(RclrsError::InvalidPayload {
                 expected: std::any::TypeId::of::<Payload>(),
@@ -178,16 +160,22 @@ impl<Payload: 'static> DynamicSubscriptionCallback<Payload> {
             match self {
                 Self::Node(cb) => {
                     let (msg, msg_info) = executable.take()?;
-                    commands.run_async(cb(msg, msg_info));
+                    (cb.0)(msg, msg_info);
+                }
+                Self::NodeAsync(cb) => {
+                    let (msg, msg_info) = executable.take()?;
+                    return Ok(Execution::Pending(cb(msg, msg_info)));
                 }
                 Self::Worker(cb) => {
                     let (msg, msg_info) = executable.take()?;
                     cb(payload, msg, msg_info);
                 }
             }
-            Ok(())
+
+            Ok(Execution::Ran)
         };
-        evaluate().take_failed_ok()
+
+        Execution::from_take(evaluate())
     }
 }
 
@@ -222,11 +210,51 @@ impl<Payload: 'static> RclPrimitive for DynamicSubscriptionExecutable<Payload> {
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
+        if self.is_node_callback {
+            ready.for_basic()?;
+            if let Some((msg, msg_info)) = self.take().take_failed_as_none()? {
+                let slot = Arc::clone(&self.callback);
+                self.commands.run_async(async move {
+                    let future = slot.run_in_turn(|callback| match callback {
+                        DynamicSubscriptionCallback::Node(callback) => {
+                            (callback.0)(msg, msg_info);
+
+                            None
+                        }
+                        DynamicSubscriptionCallback::NodeAsync(callback) => {
+                            Some(callback(msg, msg_info))
+                        }
+                        DynamicSubscriptionCallback::Worker(_) => None,
+                    });
+
+                    if let Some(future) = future.await.flatten() {
+                        future.await;
+                    }
+                });
+            }
+
+            return Ok(());
+        }
+
+        // SAFETY: The caller upholds the requirements, which are the same.
+        if let Execution::Pending(future) = unsafe { self.try_execute(ready, payload) }? {
+            self.commands.run_async(future);
+        }
+
+        Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self, payload, &self.commands)
+        let Some(mut callback) = self.callback.take() else {
+            return Ok(Execution::NoWork);
+        };
+
+        callback.execute(self, payload)
     }
 
     fn kind(&self) -> RclPrimitiveKind {
@@ -249,6 +277,7 @@ impl<Payload: 'static> RclPrimitive for DynamicSubscriptionExecutable<Payload> {
         let registration = crate::executor::event_callback::OnReadyRegistration::new(
             Arc::clone(&self.handle),
             crate::subscription::set_subscription_on_new_message,
+            crate::subscription::subscription_on_ready_slot,
             Box::new(on_ready),
         )?;
         Ok(Some(Box::new(registration)))
@@ -262,13 +291,11 @@ where
 {
     /// This handle is used to access the data that rcl holds for this subscription.
     handle: Arc<SubscriptionHandle>,
-    /// This allows us to replace the callback in the subscription task.
-    ///
-    /// Holding onto this sender will keep the subscription task alive. Once
-    /// this sender is dropped, the subscription task will end itself.
+    /// The callback, shared with the primitive in the executor so that it can be
+    /// replaced here.
     // TODO(luca) Expose an API to update the callback at runtime
     #[allow(unused)]
-    callback: Arc<Mutex<DynamicSubscriptionCallback<Scope::Payload>>>,
+    callback: Arc<CallbackSlot<DynamicSubscriptionCallback<Scope::Payload>>>,
     /// Holding onto this keeps the waiter for this subscription alive in the
     /// wait set of the executor.
     #[allow(unused)]
@@ -349,7 +376,9 @@ where
             on_ready_slot: AtomicBool::new(false),
         });
 
-        let callback = Arc::new(Mutex::new(callback.into()));
+        let callback = callback.into();
+        let is_node_callback = !matches!(callback, DynamicSubscriptionCallback::Worker(_));
+        let callback = Arc::new(CallbackSlot::new(callback));
         let metadata = Arc::new(metadata);
 
         let (waitable, lifecycle) = Waitable::new(
@@ -358,6 +387,7 @@ where
                 callback: Arc::clone(&callback),
                 commands: Arc::clone(commands),
                 metadata: Arc::clone(&metadata),
+                is_node_callback,
             }),
             Some(Arc::clone(commands.get_guard_condition())),
         );
@@ -464,5 +494,50 @@ mod tests {
             assert_eq!(info.qos_profile.durability, QoSDurabilityPolicy::Volatile);
         }
         Ok(())
+    }
+
+    #[test]
+    fn messages_are_queued_while_the_callback_runs() {
+        use crate::{Context, CreateBasicExecutor};
+        use ros_env::test_msgs::msg;
+        use std::{sync::mpsc, thread, time::Duration};
+
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        let context = Context::default();
+        let node = context
+            .create_basic_executor()
+            .create_node("queued_messages")
+            .unwrap();
+        let (started, has_started) = mpsc::channel();
+        let (finish, may_finish) = mpsc::channel();
+        let subscription = node
+            .create_dynamic_subscription(
+                "test_msgs/msg/Empty".try_into().unwrap(),
+                "queued_messages",
+                move |_, _| {
+                    started.send(()).unwrap();
+                    may_finish.recv_timeout(LIMIT).unwrap();
+                },
+            )
+            .unwrap();
+        let publisher = node
+            .create_publisher::<msg::Empty>("queued_messages")
+            .unwrap();
+        while publisher.get_subscription_count().unwrap() == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let (channel, tasks) = TaskCollector::new();
+        let executable = DynamicSubscriptionExecutable::<()> {
+            handle: Arc::clone(&subscription.handle),
+            callback: Arc::clone(&subscription.callback),
+            commands: Arc::new(WorkerCommands::new_for_test(channel, &context)),
+            metadata: Arc::clone(&subscription.metadata),
+            is_node_callback: true,
+        };
+        assert_items_are_queued(executable, tasks, has_started, finish, || {
+            publisher.publish(msg::Empty::default()).unwrap();
+        });
     }
 }

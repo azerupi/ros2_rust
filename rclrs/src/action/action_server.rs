@@ -1,9 +1,9 @@
 use super::empty_goal_status_array;
 use crate::{
     action::GoalUuid, error::ToResult, rcl_bindings::*, ActionGoalReceiver, ActionServerReady,
-    CancelResponseCode, Clock, DropGuard, GoalStatusCode, Node, NodeHandle, QoSProfile, RclPrimitive,
-    RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone, Waitable,
-    WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    CancelResponseCode, Clock, DropGuard, Execution, GoalStatusCode, Node, NodeHandle, QoSProfile,
+    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone,
+    Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use futures::future::BoxFuture;
 use ros_env::action_msgs::srv::CancelGoal_Response;
@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{atomic::AtomicBool, Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -284,7 +284,7 @@ impl<A: Action> ActionServerState<A> {
                 s: options.action_name.into(),
             })?;
 
-        let action_server_options = (&options).into();
+        let action_server_options: rcl_action_server_options_t = (&options).into();
 
         // The rcl_action_server borrows this clock by raw pointer for its
         // expired-goals timer (see `rcl_action_server_init` below), so the handle
@@ -316,11 +316,14 @@ impl<A: Action> ActionServerState<A> {
             }
         }
 
+        let expirations = GoalExpirations::new(action_server_options.result_timeout.nanoseconds);
         let handle = Arc::new(ActionServerHandle {
             rcl_action_server: Mutex::new(rcl_action_server),
             node_handle: Arc::clone(&node.handle()),
             clock: clock,
             goals: Default::default(),
+            on_ready_slots: Default::default(),
+            expirations,
         });
 
         let board = Arc::new(ActionServerGoalBoard::new(dispatch, handle, node));
@@ -404,11 +407,11 @@ impl<A: Action> ActionServerGoalBoard<A> {
         &self.node
     }
 
-    fn execute_goal_request(self: &Arc<Self>) -> Result<(), RclrsError> {
+    fn execute_goal_request(self: &Arc<Self>) -> Result<Execution, RclrsError> {
         let Some((request, goal_request_id)) =
             self.handle.take_goal_request().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let (uuid, request) = <A as Action>::split_goal_request(request);
@@ -419,10 +422,15 @@ impl<A: Action> ActionServerGoalBoard<A> {
             goal_request_id,
         );
 
-        match &mut *self.dispatch.lock()? {
+        // A panic in the user callback leaves the dispatch itself intact.
+        let mut dispatch = self.dispatch.lock().unwrap_or_else(PoisonError::into_inner);
+
+        match &mut *dispatch {
             GoalDispatch::Callback(callback) => {
-                let f = callback(requested_goal);
-                let _ = self.node.commands().run(f);
+                let goal = callback(requested_goal);
+                return Ok(Execution::Pending(Box::pin(async move {
+                    let _ = goal.await;
+                })));
             }
             GoalDispatch::Sender(sender) => {
                 // A send error means the user has dropped their receiver, so
@@ -433,14 +441,14 @@ impl<A: Action> ActionServerGoalBoard<A> {
             }
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_cancel_request(&self) -> Result<(), RclrsError> {
+    fn execute_cancel_request(&self) -> Result<Execution, RclrsError> {
         let Some((request, mut request_id)) =
             self.handle.take_cancel_request().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let response_rmw = {
@@ -513,14 +521,16 @@ impl<A: Action> ActionServerGoalBoard<A> {
                     response.return_code = response_code as i8;
                     let mut response_rmw =
                         CancelGoal_Response::into_rmw_message(Cow::Owned(response)).into_owned();
-                    return unsafe {
+                    unsafe {
                         rcl_action_send_cancel_response(
                             &*self.handle.lock(),
                             &mut request_id,
                             &mut response_rmw as *mut _ as *mut _,
                         )
                         .ok()
-                    };
+                    }?;
+
+                    return Ok(Execution::Ran);
                 }
 
                 // We don't have a special case, so continue along with the
@@ -552,14 +562,14 @@ impl<A: Action> ActionServerGoalBoard<A> {
             }
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
-    fn execute_result_request(&self) -> Result<(), RclrsError> {
+    fn execute_result_request(&self) -> Result<Execution, RclrsError> {
         let Some((request, mut request_id)) =
             self.handle.take_result_request().take_failed_as_none()?
         else {
-            return Ok(());
+            return Ok(Execution::NoWork);
         };
 
         let uuid = GoalUuid(*<A as Action>::get_result_request_uuid(&request));
@@ -586,10 +596,24 @@ impl<A: Action> ActionServerGoalBoard<A> {
             .ok()?;
         }
 
-        Ok(())
+        Ok(Execution::Ran)
     }
 
     fn execute_goal_expired(&self) -> Result<(), RclrsError> {
+        // rcl reads the clock in between. Somebody can turn it back at any time, so take the
+        // earlier time to never cover more than what rcl checked.
+        let before = self.handle.clock.now().nsec;
+        let result = self.expire_goals();
+        let now = before.min(self.handle.clock.now().nsec);
+        match result {
+            Ok(()) => self.handle.expirations.goals_expired(now),
+            Err(_) => self.handle.expirations.try_again_later(now),
+        }
+
+        result
+    }
+
+    fn expire_goals(&self) -> Result<(), RclrsError> {
         // We assume here that only one goal expires at a time. If not, the only consequence is
         // that we'll call rcl_action_expire_goals() more than necessary.
 
@@ -644,7 +668,10 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
         let ready = ready.for_action_server()?;
 
         if ready.goal_request {
-            self.board.execute_goal_request()?;
+            if let Execution::Pending(goal) = self.board.execute_goal_request()? {
+                let commands = self.board.node.commands();
+                commands.async_worker_commands().run_async(goal);
+            }
         }
 
         if ready.cancel_request {
@@ -662,12 +689,47 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
         Ok(())
     }
 
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        // An executor that is driven by events reports one part at a time, which
+        // is the only case where a single outcome can describe what happened.
+        match ready.for_action_server()? {
+            ActionServerReady::GOAL_REQUEST => self.board.execute_goal_request(),
+            ActionServerReady::CANCEL_REQUEST => self.board.execute_cancel_request(),
+            ActionServerReady::RESULT_REQUEST => self.board.execute_result_request(),
+            _ => {
+                // SAFETY: The caller upholds the requirements, which are the same.
+                unsafe { self.execute(ready, payload) }?;
+
+                Ok(Execution::Unknown)
+            }
+        }
+    }
+
     fn kind(&self) -> crate::RclPrimitiveKind {
         RclPrimitiveKind::ActionServer
     }
 
     fn handle(&self) -> RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::ActionServer(self.board.handle.lock())
+    }
+
+    #[cfg(feature = "tokio-executor")]
+    #[allow(private_interfaces)]
+    fn alarm(&self) -> Option<crate::executor::Alarm> {
+        use crate::executor::{Alarm, AlarmKind};
+
+        let server = Arc::downgrade(&self.board.handle);
+        let next = move || server.upgrade()?.expirations.next();
+
+        Some(Alarm {
+            kind: AlarmKind::Deadline(Box::new(next)),
+            clock: self.board.handle.clock.clone(),
+            handle: Arc::clone(&self.board.handle.expirations.alarm),
+        })
     }
 
     fn register_on_ready(
@@ -679,7 +741,7 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
         // An action server bundles three services (goal/cancel/result). Register
         // a push callback on each, tagging events with the matching readiness
         // flag so the executor runs the right handler. Goal expiration has no rcl
-        // push callback and is driven separately (a periodic poll in the executor).
+        // push callback and is driven separately, see `alarm`.
         let on_ready = Arc::new(on_ready);
         let handle = &self.board.handle;
         let mk = |bits: ActionServerReady| -> Box<dyn Fn(usize) + Send + Sync> {
@@ -691,26 +753,20 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
             Box::new(OnReadyRegistration::new(
                 Arc::clone(handle),
                 set_action_server_goal_callback::<A>,
-                mk(ActionServerReady {
-                    goal_request: true,
-                    ..Default::default()
-                }),
+                |handle| &handle.on_ready_slots.goal,
+                mk(ActionServerReady::GOAL_REQUEST),
             )?),
             Box::new(OnReadyRegistration::new(
                 Arc::clone(handle),
                 set_action_server_cancel_callback::<A>,
-                mk(ActionServerReady {
-                    cancel_request: true,
-                    ..Default::default()
-                }),
+                |handle| &handle.on_ready_slots.cancel,
+                mk(ActionServerReady::CANCEL_REQUEST),
             )?),
             Box::new(OnReadyRegistration::new(
                 Arc::clone(handle),
                 set_action_server_result_callback::<A>,
-                mk(ActionServerReady {
-                    result_request: true,
-                    ..Default::default()
-                }),
+                |handle| &handle.on_ready_slots.result,
+                mk(ActionServerReady::RESULT_REQUEST),
             )?),
         ];
 
@@ -767,6 +823,78 @@ pub(crate) struct ActionServerHandle<A: Action> {
     /// Ensure the `impl_*` of the action server goals remain valid until they
     /// have expired or until the rcl_action_server_t gets fini-ed.
     goals: Mutex<HashMap<GoalUuid, Arc<ActionServerGoalHandle<A>>>>,
+    /// Ensures each of rcl's callback slots has at most one registration.
+    on_ready_slots: ActionServerOnReadySlots,
+    expirations: GoalExpirations,
+}
+
+/// Knows when the goals of an action server expire.
+///
+/// rcl removes a goal once its result has been available for a certain time. It only
+/// checks that when asked to, and it reveals when that will be necessary to nobody but
+/// a wait set. This lets an executor without a wait set know it too.
+struct GoalExpirations {
+    /// Nanoseconds between the end of a goal and its expiration.
+    timeout: i64,
+    /// The earliest times at which the goals that ended can expire.
+    deadlines: Mutex<Vec<i64>>,
+    #[cfg(feature = "tokio-executor")]
+    alarm: Arc<crate::executor::AlarmHandle>,
+}
+
+impl GoalExpirations {
+    fn new(timeout: i64) -> Self {
+        Self {
+            timeout,
+            deadlines: Mutex::default(),
+            #[cfg(feature = "tokio-executor")]
+            alarm: Arc::default(),
+        }
+    }
+
+    /// Record that a goal has ended. rcl compares the clock with the time at which it was
+    /// told about the end, so `now` must not be from before that. An earlier deadline
+    /// would find the goal not expired yet, and nothing would look at it again.
+    fn goal_ended(&self, now: i64) {
+        let deadline = now.saturating_add(self.timeout.max(0));
+        self.deadlines.lock().unwrap().push(deadline);
+        self.changed();
+    }
+
+    /// Forget all goals that could have expired by `now`.
+    fn goals_expired(&self, now: i64) {
+        self.deadlines.lock().unwrap().retain(|d| *d > now);
+        self.changed();
+    }
+
+    /// Keep the goals that could have expired by `now`, but do not ask rcl again right away.
+    fn try_again_later(&self, now: i64) {
+        const DELAY: i64 = 1_000_000_000;
+
+        for deadline in &mut *self.deadlines.lock().unwrap() {
+            *deadline = (*deadline).max(now.saturating_add(DELAY));
+        }
+        self.changed();
+    }
+
+    #[cfg(feature = "tokio-executor")]
+    fn next(&self) -> Option<i64> {
+        self.deadlines.lock().unwrap().iter().min().copied()
+    }
+
+    fn changed(&self) {
+        #[cfg(feature = "tokio-executor")]
+        self.alarm.changed();
+    }
+}
+
+/// One guard per rcl callback slot of an action server. See
+/// [`OnReadySlotFn`][crate::executor::event_callback::OnReadySlotFn].
+#[derive(Default)]
+struct ActionServerOnReadySlots {
+    goal: AtomicBool,
+    cancel: AtomicBool,
+    result: AtomicBool,
 }
 
 // SAFETY: The functions accessing this type, including drop(), shouldn't care about the thread
@@ -775,12 +903,19 @@ unsafe impl Send for rcl_action_server_t {}
 
 impl<A: Action> Drop for ActionServerHandle<A> {
     fn drop(&mut self) {
+        // The timer thread would otherwise keep the clock until the executor is gone.
+        #[cfg(feature = "tokio-executor")]
+        self.expirations.alarm.remove();
+
         // Finalize the rcl action server (mirrors `ActionClientHandle`'s Drop).
-        // This runs before the struct's fields are dropped, so `_clock` is still
+        // This runs before the struct's fields are dropped, so the clock is still
         // alive — `rcl_action_server_fini` touches the expired-goals timer, which
         // borrows that clock.
         let rcl_action_server = self.rcl_action_server.get_mut().unwrap();
         let mut rcl_node = self.node_handle.rcl_node.lock().unwrap();
+        // Finalizing that timer also removes its jump callback from the clock, so nobody
+        // else may use the clock at the same time.
+        let _clock = self.clock.get_rcl_clock().lock().unwrap();
         let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
         // SAFETY: The entity lifecycle mutex is locked to protect against the risk of
         // global variables in the rmw implementation being unsafely modified during cleanup.
@@ -899,4 +1034,61 @@ enum TerminalStatus {
     Succeeded = 4,
     Cancelled = 5,
     Aborted = 6,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{test_helpers::*, *};
+    use ros_env::example_interfaces::action::{
+        Fibonacci, Fibonacci_Feedback, Fibonacci_Goal, Fibonacci_Result,
+    };
+    use std::time::{Duration, Instant};
+
+    test_with_executors! {
+        /// The server forgets each goal some time after it has ended, also if several end
+        /// at different times.
+        fn goals_expire(executor, node_name) {
+            let node = executor
+                .create_node(node_name.start_parameter_services(false))
+                .unwrap();
+            let timeout = Duration::from_millis(100);
+            let server = node
+                .create_action_server(
+                    "goals_expire".goal_expiration_timeout(timeout),
+                    |goal: RequestedGoal<Fibonacci>| async move {
+                        let BeginAcceptedGoal::Execute(goal) = goal.accept().begin() else {
+                            unreachable!("nobody cancels the goal");
+                        };
+                        goal.publish_feedback(Fibonacci_Feedback::default());
+                        goal.succeeded_with(Fibonacci_Result::default())
+                    },
+                )
+                .unwrap();
+            let client = node.create_action_client::<Fibonacci>("goals_expire").unwrap();
+            let goals = || server.board.handle.goals.lock().unwrap().len();
+
+            for _ in 0..3 {
+                let start = Instant::now();
+                let goal = client.request_goal(Fibonacci_Goal { order: 1 });
+                let done = executor.commands().run(async move {
+                    let (status, _) = goal.await.unwrap().result.await;
+                    assert_eq!(status, GoalStatusCode::Succeeded);
+                });
+                let options = SpinOptions::new().timeout(Duration::from_secs(10));
+                let errors = executor.spin(options.until_promise_resolved(done));
+                assert_eq!(errors, []);
+
+                if start.elapsed() < timeout {
+                    assert!(goals() > 0, "the goal expired too early");
+                }
+                executor.spin(SpinOptions::new().timeout(Duration::from_millis(30)));
+            }
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while goals() > 0 {
+                assert!(Instant::now() < deadline, "{} goals never expired", goals());
+                executor.spin(SpinOptions::new().timeout(Duration::from_millis(20)));
+            }
+        }
+    }
 }

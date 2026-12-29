@@ -73,6 +73,11 @@ impl Executor {
     /// The async task will run until the [`SpinConditions`] stop the Executor
     /// from spinning. The output of the async task will be the restored Executor,
     /// which you can use to resume spinning after the task is finished.
+    ///
+    /// Dropping the future early, for example in a `select!`, drops the Executor too. With
+    /// the Tokio executor no other callback starts after that, but unlike at the normal end
+    /// of a spin, callbacks that are running at that moment may finish later. To wait for
+    /// them, call [`ExecutorCommands::halt_spinning`] and await the future instead.
     pub async fn spin_async(self, options: SpinOptions) -> (Self, Vec<RclrsError>) {
         let conditions = self.make_spin_conditions(options);
         let Self {
@@ -105,7 +110,7 @@ impl Executor {
             &Context {
                 handle: Arc::clone(&context),
             },
-            &*executor_channel,
+            |options| executor_channel.create_node_channel(options),
             Box::new(()),
         );
 
@@ -264,19 +269,23 @@ impl ExecutorCommands {
         &self,
         payload: Box<dyn Any + Send>,
     ) -> Arc<WorkerCommands> {
-        Self::impl_create_worker_commands(&self.context, &*self.executor_channel, payload)
+        Self::impl_create_worker_commands(
+            &self.context,
+            |options| self.executor_channel.create_worker(options),
+            payload,
+        )
     }
 
     /// We separate out this impl function so that we can create the async worker
     /// before the [`ExecutorCommands`] is finished being constructed.
     fn impl_create_worker_commands(
         context: &Context,
-        executor_channel: &dyn ExecutorChannel,
+        create_channel: impl FnOnce(ExecutorWorkerOptions) -> Arc<dyn WorkerChannel>,
         payload: Box<dyn Any + Send>,
     ) -> Arc<WorkerCommands> {
         let (guard_condition, waitable) = GuardCondition::new(&context.handle, None);
 
-        let worker_channel = executor_channel.create_worker(ExecutorWorkerOptions {
+        let worker_channel = create_channel(ExecutorWorkerOptions {
             context: context.clone(),
             payload,
             guard_condition: Arc::clone(&guard_condition),
@@ -302,6 +311,16 @@ pub(crate) struct WorkerCommands {
 }
 
 impl WorkerCommands {
+    #[cfg(test)]
+    pub(crate) fn new_for_test(channel: Arc<dyn WorkerChannel>, context: &Context) -> Self {
+        let (wakeup_wait_set, _) = GuardCondition::new(&context.handle, None);
+
+        Self {
+            channel,
+            wakeup_wait_set,
+        }
+    }
+
     pub(crate) fn add_to_wait_set(&self, waitable: Waitable) {
         self.channel.add_to_wait_set(waitable);
         let _ = self.wakeup_wait_set.trigger();
@@ -365,6 +384,16 @@ pub trait ExecutorChannel: Send + Sync {
     /// Create a new channel specific to a worker whose payload must be
     /// initialized with the given function.
     fn create_worker(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel>;
+
+    /// Create the channel for everything that belongs directly to a node, instead of to
+    /// a [`Worker`][crate::Worker] that the user created.
+    ///
+    /// Callbacks of such primitives do not share a payload, so an executor can run them
+    /// in parallel with each other. The payload in the options is `()`. By default this
+    /// creates an ordinary worker, which runs them one at a time.
+    fn create_node_channel(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
+        self.create_worker(options)
+    }
 
     /// Wake all the wait sets that are being managed by this executor. This is
     /// used to make sure they respond to [`ExecutorCommands::halt_spinning`].

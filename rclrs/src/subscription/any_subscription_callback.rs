@@ -1,7 +1,7 @@
 use rosidl_runtime_rs::Message;
 
 use crate::{
-    subscription::SubscriptionHandle, NodeSubscriptionCallback, RclrsError, WorkerCommands,
+    subscription::SubscriptionHandle, Execution, NodeSubscriptionCallback, RclrsError,
     WorkerSubscriptionCallback,
 };
 
@@ -27,12 +27,15 @@ impl<T: Message, Payload: 'static> AnySubscriptionCallback<T, Payload> {
         &mut self,
         handle: &Arc<SubscriptionHandle>,
         payload: &mut dyn Any,
-        commands: &WorkerCommands,
-    ) -> Result<(), RclrsError> {
+    ) -> Result<Execution, RclrsError> {
         match self {
-            Self::Node(node) => node.execute(handle, commands),
+            Self::Node(node) => node.execute(handle),
             Self::Worker(worker) => worker.execute(handle, payload),
         }
+    }
+
+    pub(super) fn takes_loan(&self) -> bool {
+        matches!(self, Self::Node(callback) if callback.takes_loan())
     }
 }
 

@@ -1,8 +1,6 @@
 use rosidl_runtime_rs::Service;
 
-use crate::{
-    NodeServiceCallback, RclrsError, ServiceHandle, WorkerCommands, WorkerServiceCallback,
-};
+use crate::{Execution, NodeServiceCallback, RclrsError, ServiceHandle, WorkerServiceCallback};
 
 use std::{any::Any, sync::Arc};
 
@@ -27,10 +25,9 @@ where
         &mut self,
         handle: &Arc<ServiceHandle>,
         payload: &mut dyn Any,
-        commands: &Arc<WorkerCommands>,
-    ) -> Result<(), RclrsError> {
+    ) -> Result<Execution, RclrsError> {
         match self {
-            Self::Node(node) => node.execute(Arc::clone(&handle), commands),
+            Self::Node(node) => node.execute(handle),
             Self::Worker(worker) => worker.execute(handle, payload),
         }
     }

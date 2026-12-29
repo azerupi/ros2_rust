@@ -1,7 +1,8 @@
 use crate::{
-    clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*, Node,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind, ToLogParams, ToResult, Waitable,
-    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*,
+    CallbackSlot, Execution, Node, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind,
+    ToLogParams, ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    ENTITY_LIFECYCLE_MUTEX,
 };
 // TODO: fix me when the callback type is properly defined.
 // use std::fmt::Debug;
@@ -71,7 +72,7 @@ pub type WorkerTimer<Payload> = Arc<TimerState<Worker<Payload>>>;
 pub struct TimerState<Scope: WorkScope> {
     pub(crate) handle: Arc<TimerHandle>,
     /// The callback function that runs when the timer is due.
-    callback: Mutex<Option<AnyTimerCallback<Scope>>>,
+    callback: CallbackSlot<AnyTimerCallback<Scope>>,
     /// What was the last time lapse between calls to this timer
     last_elapse: Mutex<Duration>,
     /// We use Mutex<Option<>> here because we need to construct the TimerState object
@@ -122,9 +123,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
         .ok()?;
 
         #[cfg(feature = "tokio-executor")]
-        if let Some(notify) = self.handle.scheduler.lock().unwrap().as_ref() {
-            notify.unschedule();
-        }
+        self.handle.alarm.changed();
 
         Ok(cancel_result)
     }
@@ -199,9 +198,8 @@ impl<Scope: WorkScope> TimerState<Scope> {
     /// For all timers it will reset the last call time to now. For cancelled
     /// timers it will revert the timer to no longer being cancelled.
     pub fn reset(&self) -> Result<(), RclrsError> {
-        // Scope the rcl_timer lock so it is released before notifying the
-        // scheduler below: `reschedule` re-locks this same timer to read its
-        // next deadline, which would otherwise self-deadlock.
+        // Release the lock of the timer before notifying the timer thread, which
+        // needs it to read the next deadline.
         {
             // SAFETY: The unwrap is safe here since we never use the rcl_timer
             // in a way that could panic while the mutex is locked.
@@ -217,9 +215,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
         }
 
         #[cfg(feature = "tokio-executor")]
-        if let Some(notify) = self.handle.scheduler.lock().unwrap().as_ref() {
-            notify.reschedule();
-        }
+        self.handle.alarm.changed();
 
         Ok(())
     }
@@ -255,7 +251,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
         &self,
         callback: AnyTimerCallback<Scope>,
     ) -> Option<AnyTimerCallback<Scope>> {
-        self.callback.lock().unwrap().replace(callback)
+        self.callback.set(callback)
     }
 
     /// Remove the callback from the timer.
@@ -343,9 +339,9 @@ impl<Scope: WorkScope> TimerState<Scope> {
                 rcl_timer,
                 clock,
                 #[cfg(feature = "tokio-executor")]
-                scheduler: Arc::new(Mutex::new(None)),
+                alarm: Arc::default(),
             }),
-            callback: Mutex::new(Some(callback)),
+            callback: CallbackSlot::new(callback),
             last_elapse: Mutex::new(Duration::ZERO),
             lifecycle: Mutex::default(),
             node,
@@ -370,6 +366,13 @@ impl<Scope: WorkScope> TimerState<Scope> {
     /// Force the timer to be called, even if it is not ready to be triggered yet.
     /// We could consider making this public, but the behavior may confuse users.
     fn call(self: &Arc<Self>, any_payload: &mut dyn Any) -> Result<(), RclrsError> {
+        let Some(payload) = any_payload.downcast_mut::<Scope::Payload>() else {
+            return Err(RclrsError::InvalidPayload {
+                expected: std::any::TypeId::of::<Scope::Payload>(),
+                received: (*any_payload).type_id(),
+            });
+        };
+
         // Keep track of the time elapsed since the last call. We need to run
         // this before we trigger rcl_call.
         let last_elapse = self.time_since_last_call().unwrap_or(Duration::ZERO);
@@ -379,7 +382,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
             log_error!("timer", "Unable to call timer: {err:?}",);
         }
 
-        let Some(callback) = self.callback.lock().unwrap().take() else {
+        let Some(mut callback) = self.callback.take() else {
             log_error!(
                 "timer".once(),
                 "Timer is missing its callback information. This should not \
@@ -388,25 +391,14 @@ impl<Scope: WorkScope> TimerState<Scope> {
             return Ok(());
         };
 
-        let Some(payload) = any_payload.downcast_mut::<Scope::Payload>() else {
-            return Err(RclrsError::InvalidPayload {
-                expected: std::any::TypeId::of::<Scope::Payload>(),
-                received: (*any_payload).type_id(),
-            });
-        };
-
-        match callback {
-            AnyTimerCallback::Repeating(mut callback) => {
-                callback(payload, self);
-                self.restore_callback(AnyTimerCallback::Repeating(callback).into());
-            }
-            AnyTimerCallback::OneShot(callback) => {
-                callback(payload, self);
-                self.restore_callback(AnyTimerCallback::Inert);
-            }
-            AnyTimerCallback::Inert => {
-                self.restore_callback(AnyTimerCallback::Inert);
-            }
+        // A repeating callback runs in place, so it goes back into the slot even if
+        // it panics. A one-shot callback leaves an inert timer behind.
+        if let AnyTimerCallback::Repeating(callback) = &mut *callback {
+            callback(payload, self);
+        } else if let AnyTimerCallback::OneShot(callback) =
+            std::mem::replace(&mut *callback, AnyTimerCallback::Inert)
+        {
+            callback(payload, self);
         }
 
         Ok(())
@@ -430,15 +422,6 @@ impl<Scope: WorkScope> TimerState<Scope> {
             rcl_timer_call(&mut *rcl_timer)
         }
         .ok()
-    }
-
-    /// Used by [`Timer::execute`] to restore the state of the callback if and
-    /// only if the user has not already set a new callback.
-    fn restore_callback(&self, callback: AnyTimerCallback<Scope>) {
-        let mut self_callback = self.callback.lock().unwrap();
-        if self_callback.is_none() {
-            *self_callback = Some(callback);
-        }
     }
 }
 
@@ -515,14 +498,29 @@ impl<Scope: WorkScope> RclPrimitive for TimerExecutable<Scope> {
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
-        ready.for_basic()?;
-        if let Some(timer) = self.timer.upgrade() {
-            if timer.is_ready()? {
-                timer.call(payload)?;
-            }
-        }
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.try_execute(ready, payload) }?;
 
         Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        ready.for_basic()?;
+        let Some(timer) = self.timer.upgrade() else {
+            return Ok(Execution::NoWork);
+        };
+
+        if !timer.is_ready()? {
+            return Ok(Execution::NoWork);
+        }
+
+        timer.call(payload)?;
+
+        Ok(Execution::Ran)
     }
 
     fn kind(&self) -> RclPrimitiveKind {
@@ -534,10 +532,14 @@ impl<Scope: WorkScope> RclPrimitive for TimerExecutable<Scope> {
     }
 
     #[cfg(feature = "tokio-executor")]
-    fn timer_scheduler_handles(&self) -> Option<crate::TimerSchedulerHandles> {
-        Some(crate::TimerSchedulerHandles {
-            rcl_timer: Arc::clone(&self.handle.rcl_timer),
-            notify_slot: Arc::clone(&self.handle.scheduler),
+    #[allow(private_interfaces)]
+    fn alarm(&self) -> Option<crate::executor::Alarm> {
+        use crate::executor::{Alarm, AlarmKind};
+
+        Some(Alarm {
+            kind: AlarmKind::Timer(Arc::clone(&self.handle.rcl_timer)),
+            clock: self.handle.clock.clone(),
+            handle: Arc::clone(&self.handle.alarm),
         })
     }
 }
@@ -565,19 +567,20 @@ pub(crate) struct TimerHandle {
     pub(crate) rcl_timer: Arc<Mutex<rcl_timer_t>>,
     clock: Clock,
     #[cfg(feature = "tokio-executor")]
-    pub(crate) scheduler: Arc<Mutex<Option<crate::executor::TimerSchedulerNotify>>>,
+    alarm: Arc<crate::executor::AlarmHandle>,
 }
 
 /// 'Drop' trait implementation to be able to release the resources
 impl Drop for TimerHandle {
     fn drop(&mut self) {
-        // Drop the scheduler entry first (idempotent) so the scheduler thread
-        // can no longer touch this rcl_timer before we finalize it below.
+        // The timer thread has to forget this timer before it is finalized below.
         #[cfg(feature = "tokio-executor")]
-        if let Some(notify) = self.scheduler.lock().unwrap().take() {
-            notify.remove();
-        }
+        self.alarm.remove();
 
+        // Finalizing the timer removes its jump callback from the clock, so nobody
+        // else may use the clock at the same time. Creating a timer takes these locks
+        // in the same order.
+        let _clock = self.clock.get_rcl_clock().lock().unwrap();
         let _lifecycle = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
         unsafe {
             // SAFETY: The lifecycle mutex is locked and the clock for the timer

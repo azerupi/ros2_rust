@@ -1,12 +1,8 @@
-use std::{
-    any::Any,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use std::{any::Any, sync::MutexGuard};
 
-use crate::{
-    executor::TimerSchedulerNotify, log_error, rcl_bindings::*, InnerGuardConditionHandle,
-    RclrsError, ToResult,
-};
+use futures::future::BoxFuture;
+
+use crate::{log_error, rcl_bindings::*, InnerGuardConditionHandle, RclrsError, ToResult};
 
 /// This provides the public API for executing a waitable item.
 pub trait RclPrimitive: Send + Sync {
@@ -28,6 +24,25 @@ pub trait RclPrimitive: Send + Sync {
     /// [3]: crate::Worker
     unsafe fn execute(&mut self, ready: ReadyKind, payload: &mut dyn Any)
         -> Result<(), RclrsError>;
+
+    /// Like [`execute`][Self::execute], but tells the executor what happened.
+    ///
+    /// Executors that are driven by events use this to learn when a primitive has
+    /// no more work, and to decide where the future of an async callback runs. The
+    /// default implementation calls [`execute`][Self::execute] and returns
+    /// [`Execution::Unknown`].
+    ///
+    /// SAFETY: The requirements are the same as for [`execute`][Self::execute].
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.execute(ready, payload) }?;
+
+        Ok(Execution::Unknown)
+    }
 
     /// Indicate what kind of primitive this is.
     fn kind(&self) -> RclPrimitiveKind;
@@ -59,14 +74,39 @@ pub trait RclPrimitive: Send + Sync {
         Ok(None)
     }
 
-    /// For a timer primitive, the handles the Tokio timer scheduler needs to
-    /// drive it: the rcl timer and the slot for its notify handle (see
-    /// [`TimerSchedulerHandles`]). Timers have no rcl push-callback API, so the
-    /// scheduler drives them instead. Returns `None` for every other primitive
-    /// kind.
+    /// What the timer thread of the Tokio executor needs in order to tell when this
+    /// primitive is due. Only timers and action servers have something that becomes
+    /// ready at a point in time, for which the middleware has no callback.
     #[cfg(feature = "tokio-executor")]
-    fn timer_scheduler_handles(&self) -> Option<TimerSchedulerHandles> {
+    #[doc(hidden)]
+    #[allow(private_interfaces)]
+    fn alarm(&self) -> Option<crate::executor::Alarm> {
         None
+    }
+}
+
+/// What [`RclPrimitive::try_execute`] did.
+#[non_exhaustive]
+pub enum Execution {
+    /// There was nothing to do, for example because no message was available.
+    NoWork,
+    /// One item was processed.
+    Ran,
+    /// One item was taken and handed to an async callback. The callback is only
+    /// finished when this future is, and the executor decides where to run it.
+    Pending(BoxFuture<'static, ()>),
+    /// The primitive does not report what it did.
+    Unknown,
+}
+
+impl Execution {
+    /// Turn a failed take into [`Execution::NoWork`]. A take can fail when a
+    /// primitive is woken up although nothing is available, which is harmless.
+    pub(crate) fn from_take(result: Result<Self, RclrsError>) -> Result<Self, RclrsError> {
+        match result {
+            Err(err) if err.is_take_failed() => Ok(Self::NoWork),
+            other => other,
+        }
     }
 }
 
@@ -208,6 +248,39 @@ impl Default for ActionServerReady {
 }
 
 impl ActionServerReady {
+    /// Nothing is ready.
+    pub(crate) const NONE: Self = Self {
+        goal_request: false,
+        cancel_request: false,
+        result_request: false,
+        goal_expired: false,
+    };
+
+    /// Only the goal request is ready.
+    pub(crate) const GOAL_REQUEST: Self = Self {
+        goal_request: true,
+        ..Self::NONE
+    };
+
+    /// Only the cancel request is ready.
+    pub(crate) const CANCEL_REQUEST: Self = Self {
+        cancel_request: true,
+        ..Self::NONE
+    };
+
+    /// Only the result request is ready.
+    pub(crate) const RESULT_REQUEST: Self = Self {
+        result_request: true,
+        ..Self::NONE
+    };
+
+    /// Only the goal expiration is ready.
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) const GOAL_EXPIRED: Self = Self {
+        goal_expired: true,
+        ..Self::NONE
+    };
+
     /// Check whether any primitives in an action server are ready to be processed.
     ///
     /// SAFETY: This calls a function which is not thread-safe. The wait set and
@@ -277,6 +350,45 @@ pub struct ActionClientReady {
 }
 
 impl ActionClientReady {
+    /// Nothing is ready.
+    pub(crate) const NONE: Self = Self {
+        feedback: false,
+        status: false,
+        goal_response: false,
+        cancel_response: false,
+        result_response: false,
+    };
+
+    /// Only the feedback is ready.
+    pub(crate) const FEEDBACK: Self = Self {
+        feedback: true,
+        ..Self::NONE
+    };
+
+    /// Only the status is ready.
+    pub(crate) const STATUS: Self = Self {
+        status: true,
+        ..Self::NONE
+    };
+
+    /// Only the goal response is ready.
+    pub(crate) const GOAL_RESPONSE: Self = Self {
+        goal_response: true,
+        ..Self::NONE
+    };
+
+    /// Only the cancel response is ready.
+    pub(crate) const CANCEL_RESPONSE: Self = Self {
+        cancel_response: true,
+        ..Self::NONE
+    };
+
+    /// Only the result response is ready.
+    pub(crate) const RESULT_RESPONSE: Self = Self {
+        result_response: true,
+        ..Self::NONE
+    };
+
     pub(crate) unsafe fn check(
         wait_set: &rcl_wait_set_t,
         action_client: MutexGuard<rcl_action_client_t>,
@@ -333,18 +445,4 @@ impl Default for ActionClientReady {
             result_response: false,
         }
     }
-}
-
-/// The handles the Tokio timer scheduler needs to drive a timer: the rcl timer
-/// (to read deadlines from) and the slot where the timer keeps the
-/// [`TimerSchedulerNotify`] it receives at registration, so its `reset`/`cancel`
-/// and drop can reach the scheduler. Returned by
-/// [`RclPrimitive::timer_scheduler_handles`]; `None` for non-timer primitives.
-#[cfg(feature = "tokio-executor")]
-pub(crate) struct TimerSchedulerHandles {
-    /// The rcl timer the scheduler reads deadlines from.
-    pub rcl_timer: Arc<Mutex<rcl_timer_t>>,
-    /// Slot where the timer stores the [`TimerSchedulerNotify`] it gets back from
-    /// registration, so reset/cancel/drop can notify the scheduler.
-    pub notify_slot: Arc<Mutex<Option<TimerSchedulerNotify>>>,
 }

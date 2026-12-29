@@ -1,332 +1,215 @@
-//! Event-driven, Tokio-backed executor for rclrs.
+//! Event-driven executor on top of a Tokio runtime.
 //!
-//! Readiness is push-based (rcl `set_on_new_*_callback`), not polled. Each
-//! **Worker** (the node's default group is its main worker) gets its own
-//! `tokio::mpsc` mailbox and one spawned task that drains it. Because a Tokio
-//! task is never polled by two threads at once, that single task gives
-//! per-worker mutual exclusion *and* FIFO ordering for free; Tokio's scheduler
-//! provides the thread pool, work-stealing, and M:N multiplexing. So different
-//! workers run in parallel automatically, with no per-event spawn and nothing
-//! for the user to configure.
+//! The middleware tells this executor when something is ready, instead of the executor
+//! asking a wait set. The work is spread over [pumps][pump]: Tokio tasks that each own
+//! a payload and run the callbacks of their entities one at a time. Every
+//! [`Worker`][crate::Worker] is one pump, and so is every entity that belongs directly
+//! to a node. Tokio decides which thread runs which pump.
 //!
-//! Worker tasks are **gated by spinning**: they only execute ROS entity
-//! callbacks (subscriptions, services, clients, timers, actions) while `spin()`
-//! is active, preserving rclrs's contract that those callbacks do not run until
-//! you spin and that none are still running once `spin()` returns (quiescence is
-//! enforced by waiting for in-flight callbacks before returning).
+//! What runs when:
 //!
-//! This gating applies to entity callbacks, not to free-standing async tasks
-//! spawned through the executor commands (e.g. `commands().run(..)`): those are
-//! ordinary Tokio tasks and run on the runtime independently of `spin()`.
-//! Code that needs work confined to spinning should put it in an entity callback
-//! rather than a spawned task.
+//! - Synchronous callbacks are called directly by the pump.
+//! - An async callback of a subscription finishes before the next message is taken, so
+//!   the history setting of the subscription applies when it is slow.
+//! - Async callbacks of services and actions run in a task of their own, so one slow
+//!   request does not hold up the next.
+//! - Callbacks only *start* while the executor is spinning, and none is running when
+//!   spin returns. An async callback that is waiting for something at that moment
+//!   continues like any other Tokio task, and so does everything that was started with
+//!   [`ExecutorCommands::run`][crate::ExecutorCommands::run].
+//!
+//! If a callback panics, no other callback starts, and once the running ones are done
+//! the panic continues out of [`Executor::spin`]. An error also ends the spin.
 
+mod pump;
+#[cfg(test)]
+mod scheduling_tests;
+mod spin;
 mod timer_scheduler;
 
-use std::{
-    any::Any,
-    collections::HashMap,
-    panic::AssertUnwindSafe,
-    sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
-    time::{Duration, Instant},
-};
+use std::{sync::Arc, time::Duration};
 
 use futures::future::BoxFuture;
-use tokio::sync::{
-    mpsc::{UnboundedReceiver, UnboundedSender},
-    watch, Notify,
-};
+use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
-use crate::{
-    log_error, ActionClientReady, ActionServerReady, Context, ExecutorChannel, ExecutorRuntime,
-    ExecutorWorkerOptions, OnReadyHandle, PayloadTask, RclPrimitiveKind, RclReturnCode, RclrsError,
-    ReadyKind, SpinConditions, TimerSchedulerHandles, Waitable, WeakActivityListener,
-    WorkerChannel,
-};
-
-use timer_scheduler::{TimerRegistration, TimerScheduler};
-
-pub(crate) use timer_scheduler::TimerSchedulerNotify;
+use pump::PumpShared;
+use spin::{ExecutorShared, Outcome};
+pub(crate) use timer_scheduler::{Alarm, AlarmHandle, AlarmKind};
 
 use super::Executor;
+use crate::{
+    log_error, Context, ExecutorChannel, ExecutorRuntime, ExecutorWorkerOptions, PayloadTask,
+    RclPrimitiveKind, RclrsError, SpinConditions, Waitable, WeakActivityListener, WorkerChannel,
+};
 
-/// Identifies an entity within a worker.
-type EntityId = u64;
-
-/// A multi-threaded async executor backed by a Tokio runtime, driven by rcl push
-/// callbacks, with one task per worker (see the module docs).
+/// The runtime of the Tokio executor. Create one with [`CreateTokioExecutor`].
 pub struct TokioExecutorRuntime {
-    host: RuntimeHost,
+    /// `None` only while a helper thread drives a runtime that has no threads of its own.
+    host: Option<RuntimeHost>,
     shared: Arc<ExecutorShared>,
 }
 
 impl TokioExecutorRuntime {
-    /// Create an executor that owns a fresh multi-threaded Tokio runtime.
-    ///
-    /// Users should call [`CreateTokioExecutor::create_tokio_executor`] instead.
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()
             .expect("Failed to create Tokio runtime for rclrs executor");
+
         Self::with_runtime(runtime)
     }
 
-    /// Create an executor that owns a caller-provided Tokio runtime.
-    ///
-    /// Users should call
-    /// [`CreateTokioExecutor::create_tokio_executor_with_runtime`] instead.
-    pub(crate) fn with_runtime(runtime: tokio::runtime::Runtime) -> Self {
-        Self::from_host(RuntimeHost::Owned(runtime))
-    }
-
-    /// Create an executor that runs on a runtime adopted from the caller, rather
-    /// than owning one.
-    ///
-    /// Users should call
-    /// [`CreateTokioExecutor::create_tokio_executor_on_current_runtime`] or
-    /// [`CreateTokioExecutor::create_tokio_executor_with_handle`] instead.
-    pub(crate) fn with_handle(handle: tokio::runtime::Handle) -> Self {
-        Self::from_host(RuntimeHost::Adopted(handle))
-    }
-
-    fn from_host(host: RuntimeHost) -> Self {
-        let (spin, _) = watch::channel(false);
-        let timer_scheduler = Arc::new(TimerScheduler::new());
+    fn with_runtime(runtime: Runtime) -> Self {
         Self {
-            host,
-            shared: Arc::new(ExecutorShared {
-                spin,
-                halt: Arc::new(Notify::new()),
-                active: Arc::new(AtomicUsize::new(0)),
-                outstanding: Arc::new(AtomicUsize::new(0)),
-                errors: Arc::new(Mutex::new(Vec::new())),
-                next_entity_id: Arc::new(AtomicU64::new(0)),
-                timer_scheduler,
-            }),
+            shared: ExecutorShared::new(runtime.handle().clone()),
+            host: Some(RuntimeHost::Owned(runtime)),
         }
     }
 
-    fn take_errors(&self) -> Vec<RclrsError> {
-        std::mem::take(&mut *self.shared.errors.lock().unwrap())
+    fn with_handle(handle: Handle) -> Self {
+        Self {
+            shared: ExecutorShared::new(handle),
+            host: Some(RuntimeHost::Adopted),
+        }
     }
 
-    /// If the spin is bounded by an until-promise, spawn a task that flips the
-    /// halt flag and wakes the spin once the promise resolves, and return its
-    /// handle. The caller aborts that handle when the spin ends, so a spin that
-    /// stops for another reason (timeout, shutdown) does not leave the task
-    /// parked on `promise.await` forever, accumulating one detached task per such
-    /// spin.
-    fn arm_until_promise(
-        &self,
-        conditions: &mut SpinConditions,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        let promise = conditions.options.until_promise_resolved.take()?;
-        let halt_flag = Arc::clone(&conditions.halt_spinning);
-        let halt_notify = Arc::clone(&self.shared.halt);
-        Some(self.host.handle().spawn(async move {
-            let _ = promise.await;
-            halt_flag.store(true, Ordering::Release);
-            halt_notify.notify_waiters();
-        }))
+    /// Whether Tokio allows the current thread to block on a future.
+    fn can_block(&self) -> bool {
+        if Handle::try_current().is_err() {
+            return true;
+        }
+
+        // A current runtime alone does not rule it out. There also is one in
+        // `spawn_blocking`, for example. Tokio has no way to ask, it only panics, so
+        // without unwinding there is no way to find out.
+        cfg!(panic = "unwind")
+            && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.shared.handle().block_on(async {})
+            }))
+            .is_ok()
     }
 
-    /// The async core of spinning: open the gate so worker tasks run, wait until
-    /// the spin should stop, close the gate, then wait for in-flight callbacks to
-    /// finish (quiescence) before returning. Shared by the blocking `spin()` and
-    /// the awaitable `spin_async()`. It never calls `block_on`, so it can run on
-    /// any runtime, including the caller's in the adopted case.
-    async fn run_spin(&self, mut conditions: SpinConditions) -> Vec<RclrsError> {
-        let promise_task = self.arm_until_promise(&mut conditions);
+    /// Whether anything runs the tasks of the runtime. This waits until `limit` for it.
+    fn is_driven(&self, limit: Duration) -> bool {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.shared.handle().spawn(async move {
+            let _ = sender.send(());
+        });
 
-        let stop_time = conditions.options.timeout.map(|t| Instant::now() + t);
-        let only_once = conditions.options.only_next_available_work;
+        receiver.recv_timeout(limit).is_ok()
+    }
 
-        // Open the gate so the worker tasks process, then wait until the spin
-        // should stop.
-        let _ = self.shared.spin.send(true);
-        let timed_out = block_until_stop(
-            Arc::clone(&conditions.halt_spinning),
-            conditions.context.clone(),
-            Arc::clone(&self.shared.active),
-            Arc::clone(&self.shared.outstanding),
-            Arc::clone(&self.shared.halt),
-            stop_time,
-            only_once,
-        )
-        .await;
+    /// Spin on the runtime of the executor and wait for it from any other one.
+    async fn spin_on_host(&mut self, conditions: SpinConditions) -> Outcome {
+        let spin = Arc::clone(&self.shared).spin(conditions);
 
-        // Close the gate: worker tasks park after finishing any in-flight message.
-        let _ = self.shared.spin.send(false);
+        match self.host.take() {
+            Some(RuntimeHost::Owned(runtime))
+                if runtime.handle().runtime_flavor() == RuntimeFlavor::CurrentThread =>
+            {
+                // Such a runtime only makes progress while a thread is blocked on it.
+                let (sender, receiver) = futures::channel::oneshot::channel();
+                std::thread::spawn(move || {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        runtime.block_on(spin)
+                    }));
+                    // If nobody waits for this anymore, the runtime is dropped here,
+                    // which would not be allowed in an async context.
+                    let _ = sender.send((runtime, result));
+                });
 
-        // Cancel the until-promise watcher so it doesn't outlive this spin.
-        if let Some(task) = promise_task {
-            task.abort();
+                let (runtime, result) = receiver.await.expect("the thread always sends a result");
+                self.host = Some(RuntimeHost::Owned(runtime));
+
+                result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            }
+            host => {
+                self.host = host;
+
+                match self.shared.handle().spawn(spin).await {
+                    Ok(outcome) => outcome,
+                    Err(err) => match err.try_into_panic() {
+                        Ok(panic) => std::panic::resume_unwind(panic),
+                        // An adopted runtime was shut down.
+                        Err(_) => Outcome::default(),
+                    },
+                }
+            }
         }
-
-        // Wait for any in-flight callbacks to finish, so no ROS callback is
-        // running once the spin returns (quiescence).
-        await_quiescence(Arc::clone(&self.shared.active)).await;
-
-        // Match the basic executor's contract: a timeout is reported as a
-        // `Timeout` error rather than a silent return.
-        let mut errors = self.take_errors();
-        if timed_out {
-            errors.push(RclrsError::RclError {
-                code: RclReturnCode::Timeout,
-                msg: None,
-            });
-        }
-        errors
     }
 }
 
 impl ExecutorRuntime for TokioExecutorRuntime {
     fn channel(&self) -> Arc<dyn ExecutorChannel> {
         Arc::new(TokioExecutorChannel {
-            handle: self.host.handle(),
             shared: Arc::clone(&self.shared),
         })
     }
 
     fn spin(&mut self, conditions: SpinConditions) -> Vec<RclrsError> {
-        // `spin()` blocks the calling thread by driving the spin to completion. It
-        // must not be called from within a Tokio runtime: it would block a runtime
-        // worker thread (an immediate deadlock on a current-thread runtime), and
-        // `block_on` from inside a runtime panics anyway. Give a clear message
-        // instead, and steer callers in an async context to `spin_async().await`.
-        assert!(
-            tokio::runtime::Handle::try_current().is_err(),
-            "Executor::spin() blocks the calling thread and must not be called from \
-             within a Tokio runtime. Call Executor::spin_async().await instead.",
-        );
-
-        match &self.host {
-            RuntimeHost::Owned(runtime) => runtime.block_on(self.run_spin(conditions)),
-            // `Handle::block_on` is valid here because the assert above established
-            // we are not inside a runtime. `clone()` avoids borrowing `self.host`
-            // across the `self.run_spin(..)` borrow.
-            RuntimeHost::Adopted(handle) => handle.clone().block_on(self.run_spin(conditions)),
+        if !self.can_block() {
+            return vec![RclrsError::BlockingSpinInAsyncContext];
         }
+
+        let is_adopted = matches!(self.host, Some(RuntimeHost::Adopted));
+        let flavor = self.shared.handle().runtime_flavor();
+        if is_adopted
+            && flavor == RuntimeFlavor::CurrentThread
+            && !self.is_driven(Duration::from_secs(1))
+        {
+            log_error!(
+                "rclrs.executor.tokio_executor",
+                "This executor uses a current-thread runtime that is not running, and spin \
+                cannot run it. No callback will run and no timeout will fire until another \
+                thread blocks on that runtime. Use `spin_async` inside its `block_on`, or \
+                let the executor own the runtime.",
+            );
+        }
+
+        let spin = Arc::clone(&self.shared).spin(conditions);
+        let outcome = match &self.host {
+            Some(RuntimeHost::Owned(runtime)) => runtime.block_on(spin),
+            _ => self.shared.handle().block_on(spin),
+        };
+
+        outcome.into_errors()
     }
 
     fn spin_async(
-        self: Box<Self>,
+        mut self: Box<Self>,
         conditions: SpinConditions,
     ) -> BoxFuture<'static, (Box<dyn ExecutorRuntime>, Vec<RclrsError>)> {
-        // Drive the spin on whatever runtime awaits this future (the caller's, in
-        // the adopted case). The worker tasks run on the host runtime's threads
-        // regardless, so no `block_on` and no helper thread are needed.
+        // If this future is dropped early, the executor inside it is dropped too, which
+        // ends the spin.
         Box::pin(async move {
-            let errors = self.run_spin(conditions).await;
+            let errors = self.spin_on_host(conditions).await.into_errors();
+
             (self as Box<dyn ExecutorRuntime>, errors)
         })
     }
 }
 
-/// Where the executor's tasks run: a runtime it owns, or one adopted from the
-/// caller (e.g. the `#[tokio::main]` runtime).
+impl Drop for TokioExecutorRuntime {
+    fn drop(&mut self) {
+        self.shared.shutdown();
+
+        if let Some(RuntimeHost::Owned(runtime)) = self.host.take() {
+            if Handle::try_current().is_ok() {
+                // Tokio does not allow to wait for a runtime in an async context.
+                runtime.shutdown_background();
+            }
+        }
+
+        self.shared.timers.shutdown();
+    }
+}
+
+/// Where the tasks of the executor run.
 enum RuntimeHost {
-    /// A runtime this executor created. Used to `block_on` in the blocking
-    /// `spin()`, and dropped (shutting down its worker threads) with the executor.
-    Owned(tokio::runtime::Runtime),
-    /// A runtime adopted from the caller. We only ever spawn on it; we never
-    /// `block_on` it or shut it down.
-    Adopted(tokio::runtime::Handle),
-}
-
-impl RuntimeHost {
-    /// A handle for spawning, regardless of which kind of host this is.
-    fn handle(&self) -> tokio::runtime::Handle {
-        match self {
-            RuntimeHost::Owned(runtime) => runtime.handle().clone(),
-            RuntimeHost::Adopted(handle) => handle.clone(),
-        }
-    }
-}
-
-/// Block until the current spin should stop, returning whether it stopped because
-/// the timeout elapsed (`true`) rather than because of a halt, a context
-/// shutdown, or the available work draining (`false`).
-///
-/// With `only_once` (the spin_once pattern) it waits for work to arrive, drains
-/// it, then returns; while work is in flight it never times out mid-batch. Without
-/// it, it runs until `stop_time` (if any), a halt, or context shutdown.
-async fn block_until_stop(
-    halt: Arc<AtomicBool>,
-    context: Context,
-    active: Arc<AtomicUsize>,
-    outstanding: Arc<AtomicUsize>,
-    halt_notify: Arc<Notify>,
-    stop_time: Option<Instant>,
-    only_once: bool,
-) -> bool {
-    // For `only_once`, poll tightly so we detect the available work draining
-    // without adding latency; otherwise a coarse poll is enough (we only re-check
-    // halt/timeout/context).
-    let poll = if only_once {
-        Duration::from_micros(200)
-    } else {
-        Duration::from_millis(100)
-    };
-
-    // Whether any work has been seen this spin, so `only_once` waits for work to
-    // arrive (up to the timeout) before declaring the batch drained.
-    let mut saw_work = false;
-
-    loop {
-        if halt.load(Ordering::Acquire) {
-            return false;
-        }
-
-        // Stop spinning once the ROS context is no longer valid (shutdown).
-        if !context.ok() {
-            return false;
-        }
-
-        let busy = outstanding.load(Ordering::Acquire) > 0 || active.load(Ordering::Acquire) > 0;
-        if busy {
-            saw_work = true;
-        }
-
-        if only_once {
-            // Process the currently-available work, then stop. While work is in
-            // flight we keep draining (never time out mid-batch); once it has
-            // drained we're done. If no work is in flight we wait for some to
-            // arrive, up to the timeout.
-            if saw_work && !busy {
-                return false;
-            }
-
-            if !busy && stop_time.is_some_and(|st| Instant::now() >= st) {
-                return true;
-            }
-        } else if stop_time.is_some_and(|st| Instant::now() >= st) {
-            // Ran for the requested duration.
-            return true;
-        }
-
-        let wait = stop_time
-            .map(|st| st.saturating_duration_since(Instant::now()))
-            .unwrap_or(poll)
-            .min(poll);
-
-        tokio::select! {
-            _ = halt_notify.notified() => {}
-            _ = tokio::time::sleep(wait) => {}
-        }
-    }
-}
-
-/// Wait until no callbacks are in flight across any worker. Used by `spin()` to
-/// uphold quiescence before returning.
-async fn await_quiescence(active: Arc<AtomicUsize>) {
-    while active.load(Ordering::Acquire) > 0 {
-        tokio::time::sleep(Duration::from_micros(100)).await;
-    }
+    /// A runtime that belongs to this executor and shuts down with it.
+    Owned(Runtime),
+    /// A runtime of the caller. The executor only spawns tasks on it.
+    Adopted,
 }
 
 /// This trait allows [`Context`] to create a Tokio-based executor.
@@ -337,20 +220,23 @@ async fn await_quiescence(active: Arc<AtomicUsize>) {
 /// example the one set up by `#[tokio::main]`), so ROS callbacks and the caller's
 /// other Tokio work share a single runtime and thread pool.
 ///
-/// Inside `#[tokio::main]`, prefer the adopting constructors. An owned-runtime
-/// executor is meant for a non-async context: its blocking `spin` cannot run
-/// inside a runtime, and dropping the owned runtime from within a runtime panics
-/// (a Tokio rule). The adopting constructors avoid both, since they own no
-/// runtime.
+/// Inside `#[tokio::main]`, prefer the adopting constructors, so that there is only
+/// one set of threads. An executor with its own runtime also works there, as long as
+/// it is driven with `spin_async`.
 ///
 /// When adopting a runtime, note that:
 ///
-/// - The blocking [`Executor::spin`] must not be called from within a runtime;
-///   use [`Executor::spin_async`]`.await` from async code. (This is true even
-///   for an owned runtime: `spin` blocks the calling thread.)
+/// - The blocking [`Executor::spin`] returns an error when it is called from async
+///   code, even if the executor has its own runtime. Use [`Executor::spin_async`] there,
+///   or call `spin` inside `tokio::task::spawn_blocking`. A program that is built with
+///   `panic = "abort"` gets the error in `spawn_blocking` too, because Tokio offers no
+///   other way to tell the two apart than to catch a panic.
+/// - The blocking [`Executor::spin`] cannot run a current-thread runtime that it adopted.
+///   Some thread has to block on that runtime, or nothing runs and not even a timeout
+///   ends the spin.
 /// - The adopted runtime must have Tokio's time driver enabled (`enable_time` or
-///   `enable_all`; `#[tokio::main]` does by default), since timers and the
-///   per-worker reap interval rely on it.
+///   `enable_all`; `#[tokio::main]` does by default). Every spin relies on it, also
+///   without a timeout.
 /// - A current-thread runtime is fine for async or short non-blocking callbacks,
 ///   but a blocking or CPU-bound sync callback occupies the single thread, and
 ///   `tokio::task::block_in_place` (the usual escape hatch) panics on a
@@ -400,676 +286,95 @@ impl CreateTokioExecutor for Context {
 }
 
 struct TokioExecutorChannel {
-    handle: tokio::runtime::Handle,
     shared: Arc<ExecutorShared>,
 }
 
 impl ExecutorChannel for TokioExecutorChannel {
     fn create_worker(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
-        let (mailbox_tx, mailbox_rx) = tokio::sync::mpsc::unbounded_channel();
-        let entities = Arc::new(Mutex::new(HashMap::new()));
-        let listeners = Arc::new(Mutex::new(Vec::new()));
-
-        // One task per worker. Tokio schedules it. Different workers therefore run
-        // concurrently, while this worker's callbacks stay serialized and ordered.
-        // The reap `Interval` is created inside the spawned task (i.e. within the
-        // Tokio runtime), which is where a Tokio timer must be constructed.
-        let worker_entities = Arc::clone(&entities);
-        let worker_listeners = Arc::clone(&listeners);
-        let spinning = self.shared.spin.subscribe();
-        let error_sink = Arc::clone(&self.shared.errors);
-        let active = Arc::clone(&self.shared.active);
-        let outstanding = Arc::clone(&self.shared.outstanding);
-        let payload = options.payload;
-        self.handle.spawn(async move {
-            WorkerLoop {
-                mailbox: mailbox_rx,
-                entities: worker_entities,
-                payload,
-                listeners: worker_listeners,
-                spinning,
-                error_sink,
-                active,
-                outstanding,
-                reap: tokio::time::interval(Duration::from_secs(1)),
-            }
-            .run()
-            .await
-        });
-
         Arc::new(TokioWorkerChannel {
-            handle: self.handle.clone(),
-            mailbox: mailbox_tx,
-            entities,
-            listeners,
-            errors: Arc::clone(&self.shared.errors),
-            next_entity_id: Arc::clone(&self.shared.next_entity_id),
-            outstanding: Arc::clone(&self.shared.outstanding),
-            timer_scheduler: Arc::clone(&self.shared.timer_scheduler),
+            pump: PumpShared::spawn(&self.shared, options.payload, true),
+        })
+    }
+
+    fn create_node_channel(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
+        Arc::new(TokioNodeChannel {
+            base: PumpShared::spawn(&self.shared, options.payload, false),
         })
     }
 
     fn wake_all_wait_sets(&self) {
-        // Wake any in-progress spin so it re-checks halt_spinning promptly.
-        self.shared.halt.notify_waiters();
+        self.shared.wake();
     }
 }
 
+/// The channel of a [`Worker`][crate::Worker]. Everything goes to the same pump.
 struct TokioWorkerChannel {
-    handle: tokio::runtime::Handle,
-    mailbox: UnboundedSender<WorkerMsg>,
-    entities: Arc<Mutex<HashMap<EntityId, Arc<WorkerEntity>>>>,
-    listeners: Arc<Mutex<Vec<WeakActivityListener>>>,
-    errors: Arc<Mutex<Vec<RclrsError>>>,
-    next_entity_id: Arc<AtomicU64>,
-    outstanding: Arc<AtomicUsize>,
-    timer_scheduler: Arc<TimerScheduler>,
-}
-
-impl TokioWorkerChannel {
-    /// Build the push-callback closure for an entity. It forwards each
-    /// middleware notification (with its event count) to the entity's
-    /// [`EntityDispatch`], which combines repeated notifications so the mailbox
-    /// holds at most one pending `Ready` per entity even while spinning is paused.
-    fn make_on_ready(
-        &self,
-        dispatch: Arc<EntityDispatch>,
-        ready: Option<Arc<Mutex<ReadyKind>>>,
-    ) -> Box<dyn Fn(ReadyKind, usize) + Send + Sync> {
-        Box::new(move |kind, count| {
-            // Composite primitives merge their per-sub-entity readiness; simple
-            // ones have no accumulator and stay lock-free.
-            if let Some(acc) = &ready {
-                merge_ready(&mut acc.lock().unwrap(), kind);
-            }
-            dispatch.notify(count.max(1));
-        })
-    }
+    pump: Arc<PumpShared>,
 }
 
 impl WorkerChannel for TokioWorkerChannel {
     fn add_async_task(&self, f: BoxFuture<'static, ()>) {
-        self.handle.spawn(f);
+        self.pump.executor().spawn(f);
     }
 
-    /// Register a worker entity with the executor: insert it into the registry,
-    /// then install its push callback (for message-driven primitives) or register
-    /// it with the shared timer scheduler (for timers), so the entity's readiness
-    /// reaches this worker's mailbox.
-    ///
-    /// Guard conditions have no rcl push-callback API, so `register_on_ready`
-    /// returns `None` and they sit inert here. That is correct for the per-worker
-    /// wakeup guard conditions: there is no `rcl_wait` to interrupt, since new
-    /// entities register their callback immediately, payload tasks go straight to
-    /// the mailbox, and removals are reaped. The one guard condition that does
-    /// carry a callback is the node graph guard condition (see `node_options.rs`);
-    /// rmw exposes no "on trigger" callback for guard conditions, so on this
-    /// executor graph changes are not event-driven. This is not a correctness
-    /// regression: graph-change listeners (`Node::notify_on_graph_change`)
-    /// re-check their condition on a period regardless of notifications, so they
-    /// still resolve, just within that period rather than immediately.
-    /// Lower-latency graph-change handling is left as future work.
     fn add_to_wait_set(&self, new_entity: Waitable) {
-        let id = self.next_entity_id.fetch_add(1, Ordering::Relaxed);
-        let kind = new_entity.kind();
-
-        // Composite primitives (action servers/clients) report different readiness
-        // per sub-entity through the same entity; accumulate the merged readiness
-        // here. Simple primitives are always `Basic` and skip this (lock-free).
-        let ready: Option<Arc<Mutex<ReadyKind>>> = match kind {
-            RclPrimitiveKind::ActionServer => Some(Arc::new(Mutex::new(ReadyKind::ActionServer(
-                ActionServerReady::default(),
-            )))),
-            RclPrimitiveKind::ActionClient => Some(Arc::new(Mutex::new(ReadyKind::ActionClient(
-                ActionClientReady::default(),
-            )))),
-            _ => None,
-        };
-
-        // Shared readiness dispatch: combines repeated notifications into at most
-        // one pending `Ready` per entity, with the event count accumulated (and,
-        // for composite primitives, readiness flags merged in `ready`).
-        let dispatch = Arc::new(EntityDispatch::new(
-            id,
-            self.mailbox.clone(),
-            Arc::clone(&self.outstanding),
-        ));
-        let on_ready = self.make_on_ready(Arc::clone(&dispatch), ready.clone());
-
-        // Grab the timer-scheduler inputs before `new_entity` is moved into the
-        // registry below.
-        let timer_handles = new_entity.timer_scheduler_handles();
-        let in_use = new_entity.in_use_handle();
-
-        // Insert into the registry BEFORE registering the push callback (or the
-        // timer), so the entity is always resolvable by the time any readiness
-        // can enqueue a `Ready` for it.
-        //
-        // Registering first would race: an early middleware callback could fire,
-        // enqueue a `Ready`, and have the worker drop it (entity not found yet),
-        // leaving the dispatch flag stuck set so no further `Ready` is ever sent.
-        // The `_on_ready` handle is filled in just below, once the callback is live.
-        let entry = Arc::new(WorkerEntity {
-            waitable: Mutex::new(new_entity),
-            dispatch: Arc::clone(&dispatch),
-            ready: ready.clone(),
-            _on_ready: Mutex::new(None),
-        });
-        self.entities.lock().unwrap().insert(id, Arc::clone(&entry));
-
-        // Now register the push callback against the (already-inserted) entity.
-        // Holding the waitable lock here is safe: the callback only touches the
-        // entity's `dispatch` (atomics + mailbox), never the waitable.
-        let registration = match entry.waitable.lock().unwrap().register_on_ready(on_ready) {
-            Ok(registration) => registration,
-            Err(err) => {
-                // Surface the failure both in the log and via spin()'s error
-                // return, rather than silently leaving an inert entity.
-                log_error!(
-                    "rclrs.executor.tokio_executor",
-                    "Failed to register an on-ready callback: {err}",
-                );
-                self.errors.lock().unwrap().push(err);
-                None
-            }
-        };
-        *entry._on_ready.lock().unwrap() = registration;
-
-        // Timers have no rcl push callback. Register them with the shared timer
-        // scheduler, which paces all timers from one thread and delivers each fire
-        // through the same `dispatch` as push callbacks, so a tick is one bounded
-        // take like any other event.
-        if let Some(TimerSchedulerHandles {
-            rcl_timer,
-            notify_slot,
-        }) = timer_handles
-        {
-            let notify = self.timer_scheduler.register(TimerRegistration {
-                rcl_timer,
-                dispatch: Arc::clone(&dispatch),
-                in_use: Arc::clone(&in_use),
-            });
-            *notify_slot.lock().unwrap() = Some(notify);
-        }
-
-        // Action-server goal expiration has no rcl push callback (rcl uses an
-        // internal timer); poll it periodically so completed goals are cleaned up.
-        if kind == RclPrimitiveKind::ActionServer {
-            if let Some(acc) = ready {
-                self.handle
-                    .spawn(action_expire_driver(in_use, Arc::clone(&dispatch), acc));
-            }
-        }
+        self.pump.add_entity(new_entity);
     }
 
     fn send_payload_task(&self, f: PayloadTask) {
-        // Counts as outstanding work until a worker handles it (so
-        // `only_next_available_work` waits for payload tasks too).
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
-        let _ = self.mailbox.send(WorkerMsg::Payload(f));
+        self.pump.send_task(f);
     }
 
     fn add_activity_listener(&self, listener: WeakActivityListener) {
-        self.listeners.lock().unwrap().push(listener);
+        self.pump.add_listener(listener);
     }
 }
 
-/// State shared between the runtime and all workers.
-struct ExecutorShared {
-    /// Gate the worker tasks observe: they execute only while this is `true`.
-    spin: watch::Sender<bool>,
-
-    /// Promptly wakes `spin()` when a halt is requested.
-    halt: Arc<Notify>,
-
-    /// Number of callbacks currently executing across all workers. `spin()`
-    /// waits for this to reach zero before returning, so no ROS callback is
-    /// running once `spin()` has returned (quiescence).
-    active: Arc<AtomicUsize>,
-
-    /// Number of mailbox messages enqueued across all workers but not yet
-    /// handled (queued *or* in flight). `spin()` with `only_next_available_work`
-    /// uses this to detect when the currently-available work has drained.
-    outstanding: Arc<AtomicUsize>,
-
-    /// Errors produced by callbacks; drained and returned by `spin()`.
-    errors: Arc<Mutex<Vec<RclrsError>>>,
-
-    /// Allocates entity ids across all workers.
-    next_entity_id: Arc<AtomicU64>,
-
-    /// Shared timer scheduler (one heap, one waiter) for all workers' timers.
-    timer_scheduler: Arc<TimerScheduler>,
-}
-
-/// The per-worker event loop. Spawned once per worker (see
-/// [`TokioExecutorChannel::create_worker`]). It owns the worker's payload and
-/// drains its mailbox for the executor's lifetime, running each message against
-/// the payload (and the worker's activity listeners) while the executor is
-/// spinning.
-struct WorkerLoop {
-    mailbox: UnboundedReceiver<WorkerMsg>,
-    entities: Arc<Mutex<HashMap<EntityId, Arc<WorkerEntity>>>>,
-    payload: Box<dyn Any + Send>,
-    listeners: Arc<Mutex<Vec<WeakActivityListener>>>,
-    spinning: watch::Receiver<bool>,
-    error_sink: Arc<Mutex<Vec<RclrsError>>>,
-
-    /// Callbacks currently in flight across all workers; `spin()` waits for this
-    /// to reach zero before returning (quiescence).
-    active: Arc<AtomicUsize>,
-
-    /// Mailbox messages enqueued but not yet handled; `spin()` uses this to know
-    /// when the currently-available work has drained.
-    outstanding: Arc<AtomicUsize>,
-
-    /// Fires periodically so the loop can drop entities whose owning handle has
-    /// been released (see [`next_message`][Self::next_message]). Must be created
-    /// inside the Tokio runtime, so the loop is constructed in the spawned task.
-    reap: tokio::time::Interval,
-}
-
-impl WorkerLoop {
-    /// Drain the mailbox for the executor's lifetime. Each message is gated on
-    /// the executor spinning, then handled. Returns when the worker's mailbox is
-    /// dropped or the executor itself is dropped.
-    async fn run(mut self) {
-        loop {
-            let Some(msg) = self.next_message().await else {
-                return; // worker dropped
-            };
-
-            if !self.wait_until_spinning().await {
-                return; // executor dropped
-            }
-
-            self.handle(msg);
-
-            // The message is fully handled: it is no longer in flight, and no
-            // longer counts as outstanding work for `spin()`.
-            self.active.fetch_sub(1, Ordering::AcqRel);
-            self.outstanding.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-
-    /// Wait for the next mailbox message, reaping dropped entities on the side.
-    ///
-    /// On a periodic tick we drop entities whose owning handle has been released,
-    /// so we stop holding their rcl handle and push-callback registration.
-    /// Entities on active topics are also reaped on-event in
-    /// [`run_ready_entity`][Self::run_ready_entity]; this catches idle ones.
-    /// Returns `None` once the worker (its mailbox sender) has been dropped.
-    async fn next_message(&mut self) -> Option<WorkerMsg> {
-        // Split the borrow so `select!` can poll the reap timer and the mailbox
-        // (two separate fields) at the same time.
-        let Self {
-            reap,
-            mailbox,
-            entities,
-            ..
-        } = self;
-        loop {
-            tokio::select! {
-                _ = reap.tick() => {
-                    entities
-                        .lock()
-                        .unwrap()
-                        .retain(|_, e| e.waitable.lock().unwrap().in_use());
-                }
-                msg = mailbox.recv() => return msg,
-            }
-        }
-    }
-
-    /// Count the pending message as in-flight and block until the executor is
-    /// spinning.
-    ///
-    /// The in-flight count is incremented *before* the gate is checked, so a
-    /// concurrent `spin()` closing the gate either observes this unit (and waits
-    /// for it) or has already closed the gate before we run anything. Either way
-    /// no callback runs after `spin()` returns. While parked the count is released
-    /// so it does not hold up quiescence.
-    ///
-    /// Returns `true` once spinning, with the in-flight count left incremented;
-    /// the caller decrements it once the message is handled. Returns `false` if
-    /// the executor was dropped, with the in-flight count already released.
-    async fn wait_until_spinning(&mut self) -> bool {
-        self.active.fetch_add(1, Ordering::AcqRel);
-
-        loop {
-            if *self.spinning.borrow_and_update() {
-                return true;
-            }
-
-            self.active.fetch_sub(1, Ordering::AcqRel);
-
-            if self.spinning.changed().await.is_err() {
-                return false; // executor dropped
-            }
-
-            self.active.fetch_add(1, Ordering::AcqRel);
-        }
-    }
-
-    /// Run a single mailbox message against the worker's payload.
-    fn handle(&mut self, msg: WorkerMsg) {
-        match msg {
-            WorkerMsg::Ready { entity } => {
-                let errors = self.run_ready_entity(entity);
-                if !errors.is_empty() {
-                    self.error_sink.lock().unwrap().extend(errors);
-                }
-            }
-            WorkerMsg::Payload(task) => {
-                // Contain a panic so a bad task cannot kill the worker.
-                if std::panic::catch_unwind(AssertUnwindSafe(|| task(&mut *self.payload))).is_err()
-                {
-                    log_error!(
-                        "rclrs.executor.tokio_executor",
-                        "A payload task panicked; the executor contained the panic \
-                         and continues.",
-                    );
-                }
-            }
-        }
-    }
-
-    /// Handle a `Ready` notification for `entity`: re-arm notification combining,
-    /// then either
-    /// run its callback(s) or, if its owning handle has been dropped, deregister
-    /// it. Returns any errors the callbacks produced.
-    fn run_ready_entity(&mut self, entity: EntityId) -> Vec<RclrsError> {
-        // Clone the entry out under a brief lock so a callback may create new
-        // entities on this worker without deadlocking.
-        let Some(entry) = self.entities.lock().unwrap().get(&entity).cloned() else {
-            return Vec::new();
-        };
-
-        // Take all pending events and clear the queued flag; a notification that
-        // races this re-arms and queues a fresh `Ready`, so no wakeup is lost
-        // (see [`EntityDispatch::take_pending`]).
-        let count = entry.dispatch.take_pending();
-        let ready = match &entry.ready {
-            None => ReadyKind::Basic,
-            Some(acc) => {
-                let mut acc = acc.lock().unwrap();
-                let taken = *acc;
-                *acc = neutral_ready(&taken);
-                taken
-            }
-        };
-
-        let mut waitable = entry.waitable.lock().unwrap();
-        if !waitable.in_use() {
-            // The owning handle was dropped: deregister and never run a callback
-            // for a dropped entity.
-            drop(waitable);
-            self.entities.lock().unwrap().remove(&entity);
-            return Vec::new();
-        }
-
-        let (ran, errors) = Self::execute_ready(&mut waitable, ready, count, &mut *self.payload);
-        drop(waitable);
-
-        if ran {
-            self.run_listeners_contained();
-        }
-        errors
-    }
-
-    /// Take up to `count` items from `waitable` and run its callback for each,
-    /// stopping early once a take turns up empty.
-    ///
-    /// The work runs inside `catch_unwind` so a panicking callback cannot kill
-    /// the worker task or leak the `active`/`outstanding` counters that `spin()`
-    /// waits on (which would wedge quiescence forever). The mutex guard is held
-    /// by the caller *outside* the closure, so it drops normally (unpoisoned) if
-    /// the callback unwinds. Returns whether any callback ran and any errors.
-    fn execute_ready(
-        waitable: &mut Waitable,
-        ready: ReadyKind,
-        count: usize,
-        payload: &mut dyn Any,
-    ) -> (bool, Vec<RclrsError>) {
-        let exec = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            let mut ran = false;
-            let mut errors = Vec::new();
-            for _ in 0..count.max(1) {
-                // SAFETY: `payload` is this worker's payload and `waitable` was
-                // registered on this worker, so its primitive expects exactly
-                // this payload type.
-                match unsafe { waitable.execute_with(ready, payload) } {
-                    Ok(()) => ran = true,
-                    Err(err) if err.is_take_failed() => break,
-                    Err(err) => {
-                        errors.push(err);
-                        break;
-                    }
-                }
-            }
-            (ran, errors)
-        }));
-
-        exec.unwrap_or_else(|_| {
-            log_error!(
-                "rclrs.executor.tokio_executor",
-                "A callback panicked while spinning; the executor contained the \
-                 panic and continues. The worker's payload may now be in an \
-                 inconsistent state.",
-            );
-            (false, Vec::new())
-        })
-    }
-
-    /// Run this worker's activity listeners against the payload, containing any
-    /// panic so a bad listener cannot kill the worker task.
-    fn run_listeners_contained(&mut self) {
-        if std::panic::catch_unwind(AssertUnwindSafe(|| {
-            crate::worker::run_activity_listeners(&self.listeners, &mut *self.payload);
-        }))
-        .is_err()
-        {
-            log_error!(
-                "rclrs.executor.tokio_executor",
-                "A worker activity listener panicked; the executor contained the \
-                 panic and continues.",
-            );
-        }
+impl Drop for TokioWorkerChannel {
+    fn drop(&mut self) {
+        self.pump.seal();
     }
 }
 
-/// A message delivered to a worker's task.
-enum WorkerMsg {
-    /// The entity became ready, take and run its callback(s). At most one such
-    /// message is outstanding per entity at a time, and the worker takes all
-    /// pending events when it handles it (see [`EntityDispatch`]).
-    Ready { entity: EntityId },
-
-    /// Run a one-shot task against the worker's payload.
-    Payload(PayloadTask),
+/// The channel for everything that belongs directly to a node. Every entity gets a pump
+/// of its own.
+struct TokioNodeChannel {
+    /// For everything that is not an entity with callbacks.
+    base: Arc<PumpShared>,
 }
 
-/// Delivers an entity's readiness to its worker, combining repeated
-/// notifications so the mailbox holds at most one pending `Ready` per entity.
-///
-/// The middleware can fire many notifications for one entity in a row. Rather
-/// than queue one mailbox message per notification, we combine them: `scheduled`
-/// is set while a `Ready` for this entity is already queued and not yet handled,
-/// so further notifications only add their event count to `pending` instead of
-/// queueing another message. That keeps the mailbox to at most one pending
-/// `Ready` per entity even while spinning is paused, and no work is lost: the
-/// worker takes exactly `pending` items. `outstanding` is the executor-wide
-/// in-flight counter `spin()` uses for quiescence.
-///
-/// Shared (behind an `Arc`) by every path that can make an entity ready — the
-/// push callback, the timer scheduler, and the worker that drains it.
-pub(crate) struct EntityDispatch {
-    /// Identifies the entity in `Ready` messages.
-    id: EntityId,
-    /// The owning worker's mailbox.
-    mailbox: UnboundedSender<WorkerMsg>,
-    /// Set while a `Ready` for this entity is queued and not yet handled.
-    scheduled: AtomicBool,
-    /// Ready events reported but not yet taken by the worker.
-    pending: AtomicUsize,
-    /// Executor-wide count of queued-but-unhandled messages, for `spin()`.
-    outstanding: Arc<AtomicUsize>,
-}
-
-impl EntityDispatch {
-    fn new(
-        id: EntityId,
-        mailbox: UnboundedSender<WorkerMsg>,
-        outstanding: Arc<AtomicUsize>,
-    ) -> Self {
-        Self {
-            id,
-            mailbox,
-            scheduled: AtomicBool::new(false),
-            pending: AtomicUsize::new(0),
-            outstanding,
-        }
+impl WorkerChannel for TokioNodeChannel {
+    fn add_async_task(&self, f: BoxFuture<'static, ()>) {
+        self.base.executor().spawn(f);
     }
 
-    /// Record `events` ready events and queue a `Ready` if one isn't already in
-    /// flight. Returns `false` if the worker's mailbox is closed.
-    pub(crate) fn notify(&self, events: usize) -> bool {
-        self.pending.fetch_add(events, Ordering::AcqRel);
-        if self.scheduled.swap(true, Ordering::AcqRel) {
-            true
-        } else {
-            self.enqueue_ready()
-        }
-    }
-
-    /// Like [`notify`][Self::notify] but counts at most one pending event: for
-    /// idempotent readiness (e.g. action-goal expiry) where a single run clears
-    /// everything, so a queued-but-unhandled `Ready` must not accumulate more.
-    pub(crate) fn notify_once(&self) -> bool {
-        if self.scheduled.swap(true, Ordering::AcqRel) {
-            true
-        } else {
-            self.pending.fetch_add(1, Ordering::AcqRel);
-            self.enqueue_ready()
-        }
-    }
-
-    /// Whether a `Ready` is currently queued and not yet handled.
-    pub(crate) fn is_scheduled(&self) -> bool {
-        self.scheduled.load(Ordering::Acquire)
-    }
-
-    /// Worker side: clear the queued flag and take all pending events. Clearing
-    /// *before* the take lets a notification that races the drain queue a fresh
-    /// `Ready`, so no wakeup is lost.
-    fn take_pending(&self) -> usize {
-        self.scheduled.store(false, Ordering::Release);
-        self.pending.swap(0, Ordering::AcqRel)
-    }
-
-    /// Count one outstanding message and send the `Ready`. Returns `false` if the
-    /// mailbox is closed.
-    fn enqueue_ready(&self) -> bool {
-        self.outstanding.fetch_add(1, Ordering::AcqRel);
-        self.mailbox
-            .send(WorkerMsg::Ready { entity: self.id })
-            .is_ok()
-    }
-}
-
-/// An entity owned by a worker: registration inserts it, the worker task runs it.
-struct WorkerEntity {
-    waitable: Mutex<Waitable>,
-
-    /// Delivers this entity's readiness to the worker, combining repeated
-    /// notifications into at most one pending `Ready` (see [`EntityDispatch`]).
-    /// Shared with the entity's push callback and, for timers, the scheduler.
-    dispatch: Arc<EntityDispatch>,
-
-    /// Merged readiness for composite primitives (action servers/clients) whose
-    /// sub-entities report *different* [`ReadyKind`]s through the same entity.
-    /// Notifications OR their flags in; the worker swaps it out (resetting to the
-    /// kind's neutral value) and runs the primitive with it. `None` for primitives
-    /// with a single readiness path (subscriptions/services/clients/timers), which
-    /// are always [`ReadyKind::Basic`] — keeping their hot path lock-free.
-    ready: Option<Arc<Mutex<ReadyKind>>>,
-
-    /// Keeps the push callback registered; dropping it deregisters. `None` for
-    /// passive entities (e.g. guard conditions) or timers (driven separately).
-    /// Behind a `Mutex` so it can be filled in *after* the entity is inserted
-    /// into the registry: registering before insertion would let an early
-    /// middleware callback enqueue a `Ready` the worker can't resolve, which it
-    /// would drop, wedging the entity with its dispatch flag stuck set.
-    _on_ready: Mutex<Option<Box<dyn OnReadyHandle>>>,
-}
-
-/// OR the readiness flags of `new` into `acc`. Used to merge the
-/// per-sub-entity readiness of an action server/client into one value before the
-/// worker runs the primitive. Basic and mismatched variants leave `acc` as-is.
-fn merge_ready(acc: &mut ReadyKind, new: ReadyKind) {
-    match (acc, new) {
-        (ReadyKind::ActionServer(a), ReadyKind::ActionServer(b)) => {
-            a.goal_request |= b.goal_request;
-            a.cancel_request |= b.cancel_request;
-            a.result_request |= b.result_request;
-            a.goal_expired |= b.goal_expired;
-        }
-        (ReadyKind::ActionClient(a), ReadyKind::ActionClient(b)) => {
-            a.feedback |= b.feedback;
-            a.status |= b.status;
-            a.goal_response |= b.goal_response;
-            a.cancel_response |= b.cancel_response;
-            a.result_response |= b.result_response;
-        }
-        _ => {}
-    }
-}
-
-/// The "no readiness" value for `kind`'s variant, used to reset an accumulator
-/// after the worker has taken its merged readiness.
-fn neutral_ready(kind: &ReadyKind) -> ReadyKind {
-    match kind {
-        ReadyKind::Basic => ReadyKind::Basic,
-        ReadyKind::ActionServer(_) => ReadyKind::ActionServer(ActionServerReady::default()),
-        ReadyKind::ActionClient(_) => ReadyKind::ActionClient(ActionClientReady::default()),
-    }
-}
-
-/// How often to poll an action server for expired goals. Goal expiration is
-/// driven by an rcl-internal timer with no push callback, so we poll instead.
-/// The interval only bounds how promptly a *completed* goal is cleaned up
-/// (typically well after its multi-second result timeout), so it can be coarse.
-const ACTION_EXPIRE_POLL: Duration = Duration::from_millis(100);
-
-/// Periodically nudge an action server to expire completed goals (there is no
-/// rcl push callback for expiration). Enqueues a `goal_expired` readiness through
-/// the same coalescing path as other events; the worker runs
-/// `rcl_action_expire_goals`, which is a cheap no-op when nothing has expired.
-/// Stops once the action server's owning entity is dropped.
-async fn action_expire_driver(
-    in_use: Arc<AtomicBool>,
-    dispatch: Arc<EntityDispatch>,
-    ready: Arc<Mutex<ReadyKind>>,
-) {
-    loop {
-        tokio::time::sleep(ACTION_EXPIRE_POLL).await;
-        if !in_use.load(Ordering::Acquire) {
+    /// Guard conditions do nothing here, because the middleware cannot tell when they
+    /// are triggered. The ones that wake up a wait set are not needed. The one that
+    /// reports changes of the graph would be, but everyone who waits for such a change
+    /// also checks for it periodically, so it is only noticed a bit later.
+    fn add_to_wait_set(&self, new_entity: Waitable) {
+        if new_entity.kind() == RclPrimitiveKind::GuardCondition {
+            self.base.add_entity(new_entity);
             return;
         }
-        // Flag expiry as ready and deliver it through the dispatch. Expiry is
-        // idempotent (one run clears all expired goals), so `notify_once` keeps
-        // at most one pending take even while spinning is paused — otherwise the
-        // 100ms poll would accumulate redundant work for the whole pause.
-        merge_ready(
-            &mut ready.lock().unwrap(),
-            ReadyKind::ActionServer(ActionServerReady {
-                goal_expired: true,
-                ..Default::default()
-            }),
-        );
-        if !dispatch.notify_once() {
-            return; // worker gone
-        }
+
+        let pump = PumpShared::spawn(self.base.executor(), Box::new(()), false);
+        pump.add_entity(new_entity);
+        pump.seal();
+    }
+
+    fn send_payload_task(&self, f: PayloadTask) {
+        self.base.send_task(f);
+    }
+
+    fn add_activity_listener(&self, listener: WeakActivityListener) {
+        self.base.add_listener(listener);
+    }
+}
+
+impl Drop for TokioNodeChannel {
+    fn drop(&mut self) {
+        self.base.seal();
     }
 }
 
@@ -1160,31 +465,17 @@ mod tests {
         Ok(())
     }
 
-    /// Blocking `spin()` must not be called from within a Tokio runtime; it panics
-    /// with guidance to use `spin_async` instead.
-    ///
-    /// Uses the adopted constructor so there is no owned runtime to drop inside
-    /// this async test (dropping an owned Tokio runtime from within a runtime is
-    /// itself a panic, which is exactly why owned mode is not for `#[tokio::main]`).
+    /// A blocking `spin()` within a Tokio runtime returns an error that says what to do
+    /// instead. This also drops an executor with its own runtime in an async context.
     #[tokio::test(flavor = "multi_thread")]
-    async fn tokio_blocking_spin_within_runtime_panics() {
-        let mut executor = Context::default().create_tokio_executor_on_current_runtime();
-        let _node = executor
-            .create_node(
-                format!("test_tokio_spin_panic_{}", line!()).start_parameter_services(false),
-            )
-            .unwrap();
-
-        // A scary panic message on stderr here is expected; the test asserts the
-        // panic happened.
-        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            executor.spin(SpinOptions::default().timeout(Duration::from_millis(10)));
-        }))
-        .is_err();
-        assert!(
-            panicked,
-            "blocking spin() inside a Tokio runtime should panic"
-        );
+    async fn tokio_blocking_spin_within_runtime_is_an_error() {
+        for mut executor in [
+            Context::default().create_tokio_executor_on_current_runtime(),
+            Context::default().create_tokio_executor(),
+        ] {
+            let errors = executor.spin(SpinOptions::default());
+            assert_eq!(errors, [RclrsError::BlockingSpinInAsyncContext]);
+        }
     }
 
     /// `only_next_available_work` (spin_once) drains the currently-available work
@@ -1365,48 +656,67 @@ mod tests {
         Ok(())
     }
 
-    /// A panicking callback must not wedge the executor: spin() must still return
-    /// (quiescence counters not leaked) and the worker must survive to run other
-    /// callbacks. Without panic containment the first spin would hang forever on
-    /// quiescence and this test would time out.
+    /// A panic of a callback comes out of `spin()`. Afterwards the executor can spin
+    /// again, and the callback that panicked is still there.
     #[test]
-    fn tokio_panicking_callback_does_not_wedge() -> Result<(), RclrsError> {
+    fn tokio_panic_continues_out_of_spin() -> Result<(), RclrsError> {
         let mut executor = Context::default().create_tokio_executor();
         let node = executor
             .create_node(format!("test_tokio_panic_{}", line!()).start_parameter_services(false))?;
-        let qos = QoSProfile::default().reliable().keep_last(10);
 
-        // A subscription whose callback always panics.
-        let _panic_sub = node.create_subscription::<msg::Empty, _>(
-            "tokio_panic_topic".qos(qos),
-            |_m: msg::Empty| panic!("intentional test panic in a callback"),
-        )?;
-        let panic_pub = node.create_publisher::<msg::Empty>("tokio_panic_topic".qos(qos))?;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let _timer = node.create_timer_repeating(Duration::from_millis(1), move || {
+            if calls_cb.fetch_add(1, Ordering::Relaxed) == 0 {
+                panic!("expected panic of this test");
+            }
+        })?;
 
-        // A healthy subscription on the same worker — it must still run.
-        let healthy = Arc::new(AtomicUsize::new(0));
-        let healthy_cb = Arc::clone(&healthy);
-        let _healthy_sub = node.create_subscription::<msg::Empty, _>(
-            "tokio_healthy_topic".qos(qos),
-            move |_m: msg::Empty| {
-                healthy_cb.fetch_add(1, Ordering::Relaxed);
-            },
-        )?;
-        let healthy_pub = node.create_publisher::<msg::Empty>("tokio_healthy_topic".qos(qos))?;
-
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while healthy.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
-            // Each spin processes the panicking callback (contained) and the
-            // healthy one. If quiescence leaked, spin() here would never return.
-            let _ = panic_pub.publish(msg::Empty::default());
-            let _ = healthy_pub.publish(msg::Empty::default());
-            let _ = executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(200)));
-        }
-
-        assert!(
-            healthy.load(Ordering::Relaxed) > 0,
-            "a panicking callback wedged the worker or spin() quiescence",
+        let options = || SpinOptions::new().timeout(Duration::from_millis(200));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.spin(options());
+        }))
+        .unwrap_err();
+        assert_eq!(
+            panic.downcast_ref::<&str>(),
+            Some(&"expected panic of this test"),
         );
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+        executor.spin(options());
+        assert!(calls.load(Ordering::Relaxed) > 1);
+        Ok(())
+    }
+
+    /// The payload of a worker may be half updated after a panic, so the worker does not
+    /// run again, and `spin()` says so until it is gone.
+    #[test]
+    fn tokio_panic_poisons_worker() -> Result<(), RclrsError> {
+        let mut executor = Context::default().create_tokio_executor();
+        let node = executor.create_node(
+            format!("test_tokio_poison_{}", line!()).start_parameter_services(false),
+        )?;
+        let worker = node.create_worker(0_usize);
+        let timer =
+            worker.create_timer_repeating(Duration::from_millis(1), |calls: &mut usize| {
+                *calls += 1;
+                assert_eq!(*calls, 0, "expected panic of this test");
+            })?;
+
+        let options = || SpinOptions::new().timeout(Duration::from_millis(100));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            executor.spin(options());
+        }))
+        .unwrap_err();
+
+        assert_eq!(executor.spin(options()), [RclrsError::WorkerPoisoned]);
+
+        drop(timer);
+        drop(worker);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while executor.spin(options()) == [RclrsError::WorkerPoisoned] {
+            assert!(Instant::now() < deadline, "the worker is still poisoned");
+        }
         Ok(())
     }
 

@@ -29,8 +29,13 @@
 //!
 //! The trampoline is an `extern "C"` entry point. A Rust panic must not unwind
 //! across that boundary. User closures are therefore invoked inside
-//! [`std::panic::catch_unwind`]; on panic the registration is disabled and a
-//! fatal log is emitted once. An optional [`OnReadyPanicHook`] lets an executor
+//! [`std::panic::catch_unwind`]; on panic the registration is disabled.
+//!
+//! The trampoline must not log. It runs under middleware locks, and a log call
+//! takes `ENTITY_LIFECYCLE_MUTEX`. Another thread may hold that mutex while it
+//! creates or destroys an entity and waits for the same middleware lock, so the
+//! two would deadlock. Rust's panic hook has already printed the panic. The
+//! fatal log follows when the registration is dropped. An optional [`OnReadyPanicHook`] lets an executor
 //! record the failure and wake its spin driver without panicking or allocating
 //! in the reporter itself.
 
@@ -72,17 +77,13 @@ impl EventCallbackCtx {
     }
 
     /// Record the first panic, disable this registration, and notify an executor
-    /// if one was wired in. Must not panic or allocate unboundedly.
+    /// if one was wired in. Runs under middleware locks, so it must not panic,
+    /// log, or take any rclrs lock.
     fn report_panic(&self) {
         if self.panic_reported.swap(true, Ordering::AcqRel) {
             return;
         }
         self.enabled.store(false, Ordering::Release);
-        log_fatal!(
-            "rclrs.executor.event_callback",
-            "A push on-ready callback panicked; the registration has been disabled \
-             and will not be invoked again.",
-        );
         if let Some(on_panic) = &self.on_panic {
             on_panic();
         }
@@ -158,8 +159,7 @@ pub(crate) struct OnReadyRegistration<H: Send + Sync + 'static> {
     // after `rcl_*_fini`. See `Drop` below.
     handle: Arc<H>,
 
-    // Never read directly, held only so its `Drop` frees the callback context.
-    #[allow(dead_code)]
+    // Freed after `handle` is dropped.
     ctx: CtxBox,
 }
 
@@ -217,14 +217,21 @@ impl<H: Send + Sync + 'static> OnReadyRegistration<H> {
             unsafe { set_callback(&handle, Some(on_ready_trampoline), ctx as *const c_void).ok() };
 
         if let Err(err) = result {
-            // Registration failed, so nothing else references `ctx`. Reclaim it.
-            // SAFETY: `ctx` came from `Box::into_raw` above and was never
-            // successfully registered.
-            unsafe {
-                drop(Box::from_raw(ctx));
+            // A failed setter may still have stored the pointer. Cyclone DDS, for
+            // example, stores it before it reports an error. So never free `ctx`
+            // here. Disable it, ask the middleware to forget it, and leak it.
+            // SAFETY: `ctx` came from `Box::into_raw` above and is never freed on
+            // this path.
+            unsafe { &*ctx }.enabled.store(false, Ordering::Release);
+
+            // SAFETY: `handle` is valid, and null arguments clear the callback.
+            let cleared = unsafe { set_callback(&handle, None, std::ptr::null()).ok() };
+
+            // Free the slot only if nothing of ours can still be installed in it.
+            if cleared.is_ok() {
+                slot(&handle).store(false, Ordering::Release);
             }
-            // Release the slot we claimed so a later registration can succeed.
-            slot(&handle).store(false, Ordering::Release);
+
             return Err(err);
         }
 
@@ -232,7 +239,10 @@ impl<H: Send + Sync + 'static> OnReadyRegistration<H> {
             set_callback,
             slot,
             handle,
-            ctx: CtxBox(ctx),
+            ctx: CtxBox {
+                ptr: ctx,
+                is_leaked: false,
+            },
         })
     }
 }
@@ -247,19 +257,43 @@ impl<H: Send + Sync + 'static> Drop for OnReadyRegistration<H> {
         //
         // SAFETY: handle is valid and locked by the setter. A null callback +
         // null user_data clears the registration.
-        unsafe {
-            let _ = (self.set_callback)(&self.handle, None, std::ptr::null());
+        let cleared = unsafe { (self.set_callback)(&self.handle, None, std::ptr::null()).ok() };
+
+        if cleared.is_ok() {
+            // Release this registration's callback slot so a new registration can be made.
+            (self.slot)(&self.handle).store(false, Ordering::Release);
+        } else {
+            // The middleware may still use the callback, and others may keep the entity
+            // alive. So keep the slot, make the callback do nothing and leak its context.
+            // SAFETY: `ctx` is valid until `CtxBox::drop`.
+            unsafe { &*self.ctx.ptr }
+                .enabled
+                .store(false, Ordering::Release);
+            self.ctx.is_leaked = true;
         }
 
-        // Release this registration's callback slot so a new registration can be made.
-        (self.slot)(&self.handle).store(false, Ordering::Release);
+        // SAFETY: `ctx` is freed after this function returns, by `CtxBox::drop`.
+        if unsafe { &*self.ctx.ptr }
+            .panic_reported
+            .load(Ordering::Acquire)
+        {
+            log_fatal!(
+                "rclrs.executor.event_callback",
+                "A push on-ready callback panicked, so its registration was \
+                 disabled and stopped receiving events.",
+            );
+        }
     }
 }
 
 /// Owns the heap-allocated [`EventCallbackCtx`] and frees it on drop. Kept as a
 /// separate field of [`OnReadyRegistration`] so its drop runs *after* the
 /// `handle` Arc.
-struct CtxBox(*mut EventCallbackCtx);
+struct CtxBox {
+    ptr: *mut EventCallbackCtx,
+    /// Set if the middleware may keep using the context.
+    is_leaked: bool,
+}
 
 // SAFETY: the pointer is only dereferenced by the middleware via the trampoline
 // (forwarding to a `Send + Sync` closure). It carries no thread-unsafe state.
@@ -268,12 +302,16 @@ unsafe impl Sync for CtxBox {}
 
 impl Drop for CtxBox {
     fn drop(&mut self) {
+        if self.is_leaked {
+            return;
+        }
+
         // SAFETY: by the time this runs, `OnReadyRegistration::drop` has cleared
         // the callback and the `handle` field has been dropped (finalizing the
         // rcl entity if it was the last reference), so no middleware thread can
         // still be dereferencing this context. Reclaim it exactly once.
         unsafe {
-            drop(Box::from_raw(self.0));
+            drop(Box::from_raw(self.ptr));
         }
     }
 }
@@ -577,5 +615,51 @@ mod tests {
             .expect("slot A should be reusable after its registration dropped");
 
         drop(reg_b);
+    }
+
+    /// If the middleware refuses to forget the callback, it may still call it. So its
+    /// context has to stay, and nobody else may use the slot.
+    #[test]
+    fn context_survives_a_failure_to_clear_the_callback() {
+        #[derive(Default)]
+        struct Handle {
+            slot: AtomicBool,
+            installed: std::sync::Mutex<(rcl_event_callback_t, usize)>,
+        }
+
+        unsafe fn refuse_to_clear(
+            handle: &Handle,
+            callback: rcl_event_callback_t,
+            user_data: *const c_void,
+        ) -> rcl_ret_t {
+            if callback.is_none() {
+                return 1;
+            }
+
+            *handle.installed.lock().unwrap() = (callback, user_data as usize);
+            0
+        }
+
+        let handle = Arc::new(Handle::default());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let registration = OnReadyRegistration::new(
+            Arc::clone(&handle),
+            refuse_to_clear,
+            |handle| &handle.slot,
+            Box::new(move |_| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap();
+        drop(registration);
+
+        assert_eq!(Arc::strong_count(&calls), 2, "the context was freed");
+        assert!(handle.slot.load(Ordering::Relaxed));
+
+        let (callback, user_data) = *handle.installed.lock().unwrap();
+        // SAFETY: The context still exists, which was checked above.
+        unsafe { callback.unwrap()(user_data as *const c_void, 1) };
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

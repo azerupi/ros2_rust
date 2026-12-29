@@ -3,9 +3,18 @@
 pub(crate) mod graph_helpers;
 pub(crate) use self::graph_helpers::*;
 
-use crate::{Executor, SpinOptions};
+use crate::{
+    Executor, PayloadTask, RclPrimitive, ReadyKind, SpinOptions, Waitable, WeakActivityListener,
+    WorkerChannel,
+};
+use futures::future::BoxFuture;
 use std::{
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc::{channel, Receiver, Sender},
+        Arc,
+    },
+    thread,
     time::{Duration, Instant},
 };
 
@@ -134,3 +143,69 @@ macro_rules! test_with_executors {
 }
 
 pub(crate) use test_with_executors;
+
+/// A worker without an executor. It hands the async tasks to the test, which decides when
+/// and where they run.
+pub(crate) struct TaskCollector {
+    tasks: Sender<BoxFuture<'static, ()>>,
+}
+
+impl TaskCollector {
+    pub(crate) fn new() -> (Arc<Self>, Receiver<BoxFuture<'static, ()>>) {
+        let (tasks, receiver) = channel();
+
+        (Arc::new(Self { tasks }), receiver)
+    }
+}
+
+impl WorkerChannel for TaskCollector {
+    fn add_async_task(&self, task: BoxFuture<'static, ()>) {
+        let _ = self.tasks.send(task);
+    }
+
+    fn add_to_wait_set(&self, _: Waitable) {}
+
+    fn send_payload_task(&self, _: PayloadTask) {}
+
+    fn add_activity_listener(&self, _: WeakActivityListener) {}
+}
+
+/// Check that an item which arrives while the callback of a node runs is taken, because
+/// otherwise the wait set would wake up for it over and over. It also must not get lost
+/// when a runtime runs its task at the same time as the first one.
+///
+/// The callback has to send to `has_started` and then wait for `finish`.
+pub(crate) fn assert_items_are_queued(
+    mut executable: impl RclPrimitive,
+    tasks: Receiver<BoxFuture<'static, ()>>,
+    has_started: Receiver<()>,
+    finish: Sender<()>,
+    send_item: impl Fn(),
+) {
+    const LIMIT: Duration = Duration::from_secs(5);
+
+    let mut start_item = || {
+        send_item();
+        for _ in 0..500 {
+            // SAFETY: This is for callbacks of a node, whose payload is `()`.
+            unsafe { executable.execute(ReadyKind::Basic, &mut ()) }.unwrap();
+            if let Ok(task) = tasks.recv_timeout(Duration::from_millis(10)) {
+                return thread::spawn(|| futures::executor::block_on(task));
+            }
+        }
+        panic!("the item was never taken");
+    };
+
+    let first = start_item();
+    has_started.recv_timeout(LIMIT).unwrap();
+    let second = start_item();
+    thread::sleep(Duration::from_millis(50));
+
+    finish.send(()).unwrap();
+    has_started
+        .recv_timeout(LIMIT)
+        .expect("the second item was dropped");
+    finish.send(()).unwrap();
+    first.join().unwrap();
+    second.join().unwrap();
+}

@@ -8,10 +8,10 @@ use std::{
 use rosidl_runtime_rs::{Message, Service as ServiceIDL};
 
 use crate::{
-    error::ToResult, rcl_bindings::*, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle,
-    NodeState, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError,
-    ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    error::TakeFailedAsNone, error::ToResult, rcl_bindings::*, CallbackSlot, Clock, Execution,
+    IntoPrimitiveOptions, MessageCow, Node, NodeHandle, NodeState, QoSProfile, RclPrimitive,
+    RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, Waitable, WaitableLifecycle,
+    WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_service_callback;
@@ -78,7 +78,7 @@ where
     /// This handle is used to access the data that rcl holds for this service.
     handle: Arc<ServiceHandle>,
     /// This is the callback that will be executed each time a request arrives.
-    callback: Arc<Mutex<AnyServiceCallback<T, Scope::Payload>>>,
+    callback: Arc<CallbackSlot<AnyServiceCallback<T, Scope::Payload>>>,
     /// Holding onto this keeps the waiter for this service alive in the wait
     /// set of the executor.
     #[allow(unused)]
@@ -106,7 +106,8 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let ServiceOptions { name, qos } = options.into();
-        let callback = Arc::new(Mutex::new(callback));
+        let is_node_callback = matches!(callback, AnyServiceCallback::Node(_));
+        let callback = Arc::new(CallbackSlot::new(callback));
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_service = unsafe { rcl_get_zero_initialized_service() };
         let type_support = <T as rosidl_runtime_rs::Service>::get_type_support()
@@ -154,6 +155,7 @@ where
                 handle: Arc::clone(&handle),
                 callback: Arc::clone(&callback),
                 commands: Arc::clone(&commands),
+                is_node_callback,
             }),
             Some(Arc::clone(commands.get_guard_condition())),
         );
@@ -216,7 +218,7 @@ impl<T: ServiceIDL> ServiceState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_callback<Args>(&self, callback: impl IntoNodeServiceCallback<T, Args>) {
         let callback = callback.into_node_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 
     /// Set the callback of this service, replacing the callback that was
@@ -228,7 +230,7 @@ impl<T: ServiceIDL> ServiceState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_async_callback<Args>(&self, callback: impl IntoAsyncServiceCallback<T, Args>) {
         let callback = callback.into_async_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 }
 
@@ -244,7 +246,7 @@ impl<T: ServiceIDL, Payload: 'static + Send + Sync> ServiceState<T, Worker<Paylo
         callback: impl IntoWorkerServiceCallback<T, Payload, Args>,
     ) {
         let callback = callback.into_worker_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 }
 
@@ -280,8 +282,46 @@ impl<'a, T: IntoPrimitiveOptions<'a>> From<T> for ServiceOptions<'a> {
 
 struct ServiceExecutable<T: ServiceIDL, Scope: WorkScope> {
     handle: Arc<ServiceHandle>,
-    callback: Arc<Mutex<AnyServiceCallback<T, Scope::Payload>>>,
+    callback: Arc<CallbackSlot<AnyServiceCallback<T, Scope::Payload>>>,
     commands: Arc<WorkerCommands>,
+    /// Whether the callback belongs to a node instead of a worker, which never changes.
+    ///
+    /// An executor with a wait set for each node should not run such a callback on the
+    /// thread of that wait set. It would hold up everything else of the node, and it could
+    /// never wait for something that arrives there, like the response of another service.
+    is_node_callback: bool,
+}
+
+impl<T, Scope> ServiceExecutable<T, Scope>
+where
+    T: ServiceIDL,
+    Scope: WorkScope,
+{
+    /// Take a request and queue the callback for it, see [`Self::is_node_callback`].
+    fn execute_on_spin_thread(&self) -> Result<(), RclrsError> {
+        let Some((msg, info)) = self
+            .handle
+            .take_request_with_info::<T>()
+            .take_failed_as_none()?
+        else {
+            return Ok(());
+        };
+
+        let handle = Arc::clone(&self.handle);
+        let slot = Arc::clone(&self.callback);
+        self.commands.run_async(async move {
+            let execution = slot.run_in_turn(|callback| match callback {
+                AnyServiceCallback::Node(callback) => callback.respond(&handle, msg, info),
+                AnyServiceCallback::Worker(_) => Execution::NoWork,
+            });
+
+            if let Some(Execution::Pending(future)) = execution.await {
+                future.await;
+            }
+        });
+
+        Ok(())
+    }
 }
 
 impl<T, Scope> RclPrimitive for ServiceExecutable<T, Scope>
@@ -294,11 +334,30 @@ where
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
+        if self.is_node_callback {
+            ready.for_basic()?;
+            return self.execute_on_spin_thread();
+        }
+
+        // SAFETY: The caller upholds the requirements, which are the same.
+        if let Execution::Pending(future) = unsafe { self.try_execute(ready, payload) }? {
+            self.commands.run_async(future);
+        }
+
+        Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self.handle, payload, &self.commands)
+        let Some(mut callback) = self.callback.take() else {
+            return Ok(Execution::NoWork);
+        };
+
+        callback.execute(&self.handle, payload)
     }
 
     fn kind(&self) -> crate::RclPrimitiveKind {
@@ -567,5 +626,146 @@ mod tests {
         check_names_and_types(service_names_and_types);
 
         Ok(())
+    }
+
+    test_with_executors! {
+        /// A synchronous callback of a node can wait for the response of another service
+        /// through a client of the same node.
+        fn service_callback_can_wait_for_its_node(executor, node_name) {
+            use crate::{IntoNodeOptions, Promise, SpinOptions};
+            use ros_env::test_msgs::srv;
+            use std::time::Duration;
+
+            let node = executor
+                .create_node(node_name.start_parameter_services(false))
+                .unwrap();
+            let worker = node.create_worker(());
+            let _inner_service = worker
+                .create_service::<srv::Empty, _>("inner", |_: srv::Empty_Request| {
+                    srv::Empty_Response::default()
+                })
+                .unwrap();
+            let inner = node.create_client::<srv::Empty>("inner").unwrap();
+            let _outer_service = node
+                .create_service::<srv::Empty, _>("outer", move |request: srv::Empty_Request| {
+                    let response: Promise<srv::Empty_Response> = inner.call(request).unwrap();
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = sender.send(futures::executor::block_on(response));
+                    });
+
+                    receiver
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("the inner response never arrived")
+                        .unwrap()
+                })
+                .unwrap();
+            let outer = node.create_client::<srv::Empty>("outer").unwrap();
+
+            let (sender, done) = futures::channel::oneshot::channel();
+            let _ = executor.commands().run(async move {
+                outer.notify_on_service_ready().await.unwrap();
+                let _: srv::Empty_Response =
+                    outer.call(srv::Empty_Request::default()).unwrap().await.unwrap();
+                let _ = sender.send(());
+            });
+            let options = SpinOptions::new()
+                .timeout(Duration::from_secs(10))
+                .until_promise_resolved(done);
+            assert_eq!(executor.spin(options), []);
+        }
+    }
+
+    #[test]
+    fn requests_are_queued_while_the_callback_runs() {
+        use crate::{Context, CreateBasicExecutor, Promise};
+        use ros_env::test_msgs::srv;
+        use std::{sync::mpsc, thread, time::Duration};
+
+        const LIMIT: Duration = Duration::from_secs(5);
+
+        let context = Context::default();
+        let node = context
+            .create_basic_executor()
+            .create_node("queued_requests")
+            .unwrap();
+        let (started, has_started) = mpsc::channel();
+        let (finish, may_finish) = mpsc::channel();
+        let service = node
+            .create_service::<srv::Empty, _>("queued_requests", move |_: srv::Empty_Request| {
+                started.send(()).unwrap();
+                may_finish.recv_timeout(LIMIT).unwrap();
+                srv::Empty_Response::default()
+            })
+            .unwrap();
+        let client = node.create_client::<srv::Empty>("queued_requests").unwrap();
+        while !client.service_is_ready().unwrap() {
+            thread::sleep(Duration::from_millis(1));
+        }
+
+        let (channel, tasks) = TaskCollector::new();
+        let executable = ServiceExecutable::<srv::Empty, Node> {
+            handle: Arc::clone(&service.handle),
+            callback: Arc::clone(&service.callback),
+            commands: Arc::new(WorkerCommands::new_for_test(channel, &context)),
+            is_node_callback: true,
+        };
+        assert_items_are_queued(executable, tasks, has_started, finish, || {
+            let _response: Promise<srv::Empty_Response> =
+                client.call(srv::Empty_Request::default()).unwrap();
+        });
+    }
+
+    test_with_executors! {
+        /// A synchronous callback can have mutable state, and it can replace itself.
+        fn service_callback_can_replace_itself(executor, node_name) {
+            use crate::{IntoNodeOptions, Promise, SpinOptions};
+            use ros_env::test_msgs::srv;
+            use std::time::Duration;
+
+            let node = executor
+                .create_node(node_name.start_parameter_services(false))
+                .unwrap();
+            let slot = Arc::new(Mutex::new(None::<Service<srv::BasicTypes>>));
+            let respond = |number: i32| {
+                let mut response = srv::BasicTypes_Response::default();
+                response.int32_value = number;
+                response
+            };
+
+            let slot_cb = Arc::clone(&slot);
+            let mut calls = 0;
+            let service = node
+                .create_service::<srv::BasicTypes, _>(
+                    "replace_callback",
+                    move |_: srv::BasicTypes_Request| {
+                        calls += 1;
+                        if calls == 2 {
+                            let slot = slot_cb.lock().unwrap();
+                            slot.as_ref()
+                                .unwrap()
+                                .set_callback(move |_: srv::BasicTypes_Request| respond(-1));
+                        }
+                        respond(calls)
+                    },
+                )
+                .unwrap();
+            *slot.lock().unwrap() = Some(service);
+
+            let client = node
+                .create_client::<srv::BasicTypes>("replace_callback")
+                .unwrap();
+            for expected in [1, 2, -1, -1] {
+                let response: Promise<srv::BasicTypes_Response> = client
+                    .call(srv::BasicTypes_Request::default())
+                    .unwrap();
+                let done = executor.commands().run(async move {
+                    assert_eq!(response.await.unwrap().int32_value, expected);
+                });
+                let options = SpinOptions::new().timeout(Duration::from_secs(10));
+                let errors = executor.spin(options.until_promise_resolved(done));
+                assert_eq!(errors, []);
+            }
+        }
     }
 }

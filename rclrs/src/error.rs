@@ -90,6 +90,14 @@ pub enum RclrsError {
     /// registration is rejected rather than allowed to corrupt the RAII
     /// handle's semantics.
     OnReadyAlreadyRegistered,
+    /// [`Executor::spin`][crate::Executor::spin] was called from async code, where Tokio
+    /// does not allow blocking. Use [`Executor::spin_async`][crate::Executor::spin_async]
+    /// there, or call `spin` inside `tokio::task::spawn_blocking`.
+    BlockingSpinInAsyncContext,
+    /// A callback of a [`Worker`][crate::Worker] panicked in an earlier spin, so its
+    /// payload may be in an inconsistent state. The Tokio executor does not spin again
+    /// until the worker and everything that was created from it is dropped.
+    WorkerPoisoned,
 }
 
 impl RclrsError {
@@ -185,6 +193,20 @@ impl Display for RclrsError {
                     rcl allows only one callback per entity slot",
                 )
             }
+            RclrsError::BlockingSpinInAsyncContext => {
+                write!(
+                    f,
+                    "Executor::spin blocks its thread and cannot be called from async \
+                    code. Use Executor::spin_async or tokio::task::spawn_blocking instead",
+                )
+            }
+            RclrsError::WorkerPoisoned => {
+                write!(
+                    f,
+                    "A callback of a worker panicked in an earlier spin, so its payload may \
+                    be inconsistent. Drop the worker and its entities to continue",
+                )
+            }
         }
     }
 }
@@ -234,6 +256,8 @@ impl Error for RclrsError {
             RclrsError::InvalidReadyInformation { .. } => None,
             RclrsError::GoalAcceptanceError => None,
             RclrsError::OnReadyAlreadyRegistered => None,
+            RclrsError::BlockingSpinInAsyncContext => None,
+            RclrsError::WorkerPoisoned => None,
         }
     }
 }

@@ -1,564 +1,476 @@
-//! Shared timer scheduler for the Tokio executor.
+//! One thread per executor that tells pumps when a timer is due.
 //!
-//! One min-heap keyed by next deadline drives all timers. A dedicated OS thread
-//! waits on a [`Condvar`] until the earliest deadline. Pacing is decoupled from
-//! execution: the scheduler enqueues `Ready` messages and advances deadlines
-//! without waiting for worker callbacks.
+//! The middleware has no callback for timers. rcl stays the only source of truth for
+//! them: this thread keeps a deadline for each one, and when that is reached it asks
+//! rcl whether the timer is really due. If so, it signals the pump and moves on to the
+//! next period, without waiting for the callback. A tick that comes while the callback
+//! of the previous one is still queued or running is skipped.
 //!
-//! ## Design
+//! Everything that may change a deadline from the outside, like a reset or simulated
+//! time, only asks the thread to have another look. So there is no second copy of the
+//! state of a timer that could get out of step with rcl.
 //!
-//! The waiter is a plain OS thread blocking on a [`std::sync::Condvar`], not a
-//! Tokio task. That buys precise pacing (a direct `wait_timeout`), isolation from
-//! the worker tasks, and independence from the Tokio timer driver, at the cost
-//! of having to guard the blocking wait by hand.
+//! This is a thread and not a Tokio task, because the timers of Tokio only have a
+//! resolution of 1 ms.
 //!
-//! The waiter computes its sleep from the heap under the state lock, then
-//! *releases* that lock before blocking, so producers (`register` / `reschedule`
-//! / `cancel`) stay responsive instead of being held off for the whole sleep.
-//!
-//! There is a possibility for a wakeup to be lost. A producer can mutate the heap and
-//! signal in the gap between the waiter "deciding to sleep" and "actually
-//! sleeping", and a bare condvar only wakes a thread that is *already* parked, so
-//! the signal would be missed and the waiter would oversleep.
-//!
-//! [`TimerSchedulerState::generation`] closes that window. It is a version stamp
-//! bumped on every change the waiter cares about (see [`bump_generation`]); the
-//! waiter snapshots it under the state lock and, immediately before blocking,
-//! re-checks it under the condvar's own lock (a separate, tiny lock so producers
-//! never contend on the state lock during the wait). If it moved, the waiter
-//! skips the wait and recomputes against the fresh state.
-//!
-//! This generation dance is the hand-rolled equivalent of what an async design
-//! gets for free from a `tokio::select!` over a `sleep` and a `watch`/`Notify`:
-//! the lost-wakeup is universal to notify-style signaling, but a *synchronous*
-//! condvar is what forces us to reconstruct the "something changed, re-evaluate"
-//! coalescing ourselves rather than leaning on the runtime's poll model.
-//!
-//! ## Practical limits (Linux, measured)
-//!
-//! - Single timer: ~16 kHz before worker round-trip latency caps throughput.
-//!   Recommended ≤ ~5 kHz with margin.
-//! - Many timers: hundreds of kHz aggregate on one worker (empty callbacks).
-//! - Heavy callbacks serialize: keep `rate × work_us` well below 1e6 µs/s.
+//! The lock of the scheduler is never held together with the lock of a timer or clock.
 
 use std::{
-    cmp::Ordering as CmpOrdering,
+    cmp::Reverse,
     collections::{BinaryHeap, HashMap},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
-    },
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
 
+use super::pump::Source;
 use crate::{
+    clock::ClockObserver,
+    log_error,
     rcl_bindings::{
         rcl_timer_get_period, rcl_timer_get_time_until_next_call, rcl_timer_is_canceled,
-        rcl_timer_is_ready, rcl_timer_t,
+        rcl_timer_t,
     },
-    ToResult,
+    Clock, ClockType, RclrsError, ToResult,
 };
 
-use super::EntityDispatch;
+/// The system clock can be moved at any time without notice, which has no effect on the
+/// clock that a thread sleeps on. So look at least this often.
+const SYSTEM_CLOCK_POLL: Duration = Duration::from_secs(1);
 
-/// Drives every timer owned by a single Tokio executor.
-///
-/// There is one `TimerScheduler` per executor. It owns the shared
-/// [`TimerSchedulerState`] (the deadline heap and the timer table) and a
-/// dedicated OS thread that sleeps until the earliest deadline and then enqueues
-/// ticks on the owning workers' mailboxes. Timers register via [`register`] and
-/// receive a [`TimerSchedulerNotify`] handle they use to reschedule/cancel
-/// themselves; dropping the scheduler stops and joins the thread.
-///
-/// [`register`]: TimerScheduler::register
-pub(crate) struct TimerScheduler {
-    /// Heap + timer table, shared with the waiter thread and every notify handle.
-    state: Arc<Mutex<TimerSchedulerState>>,
-    /// Wakeup/shutdown signaling shared with the waiter thread.
-    wake: Arc<SharedWake>,
-    /// The waiter thread; `Option` so [`Drop`] can `take()` and join it.
-    thread_waiter: Option<JoinHandle<()>>,
+/// How long to wait after rcl failed to report the state of a timer.
+const RETRY_AFTER_ERROR: Duration = Duration::from_millis(50);
+
+/// Something that becomes ready at a point in time. See
+/// [`RclPrimitive::alarm`][crate::RclPrimitive::alarm].
+pub(crate) struct Alarm {
+    pub(crate) kind: AlarmKind,
+    /// The clock that the time refers to.
+    pub(crate) clock: Clock,
+    /// Lets the owner tell the scheduler about changes.
+    pub(crate) handle: Arc<AlarmHandle>,
+}
+
+pub(crate) enum AlarmKind {
+    Timer(Arc<Mutex<rcl_timer_t>>),
+    /// Returns the next deadline in nanoseconds, if there is one. It has to return a
+    /// later one or `None` after the pump has handled it.
+    Deadline(Box<dyn Fn() -> Option<i64> + Send + Sync>),
+}
+
+/// Connects the owner of an alarm with the scheduler. It does nothing until the alarm
+/// is registered.
+#[derive(Default)]
+pub(crate) struct AlarmHandle {
+    registration: OnceLock<(Weak<Shared>, u64)>,
+}
+
+impl AlarmHandle {
+    /// Tell the scheduler that the deadline may be different now.
+    pub(crate) fn changed(&self) {
+        self.with_scheduler(|state, id| state.check_soon(id));
+    }
+
+    /// Make the scheduler forget the alarm. It does not use it anymore afterwards,
+    /// except for a check that is already running, which has its own reference.
+    pub(crate) fn remove(&self) {
+        self.with_scheduler(|state, id| {
+            state.entries.remove(&id);
+        });
+    }
+
+    fn with_scheduler(&self, f: impl FnOnce(&mut State, u64)) {
+        let Some((shared, id)) = self.registration.get() else {
+            return;
+        };
+
+        if let Some(shared) = shared.upgrade() {
+            f(&mut shared.lock(), *id);
+            shared.changed.notify_one();
+        }
+    }
+}
+
+/// See the module docs.
+pub(super) struct TimerScheduler {
+    shared: Arc<Shared>,
+    /// Runs when somebody sets the time of a clock that an alarm uses.
+    clock_observer: Arc<ClockObserver>,
+    /// Started for the first alarm.
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TimerScheduler {
-    /// Create the scheduler and spawn its waiter thread (initially idle, with no
-    /// timers registered).
-    pub(crate) fn new() -> Self {
-        let state = Arc::new(Mutex::new(TimerSchedulerState::default()));
-        let wake = Arc::new(SharedWake::default());
-
-        let thread_waiter = Some(spawn_thread_waiter(Arc::clone(&state), Arc::clone(&wake)));
+    pub(super) fn new() -> Self {
+        let shared = Arc::<Shared>::default();
+        let weak = Arc::downgrade(&shared);
+        let clock_observer = Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.lock().is_clock_changed = true;
+                shared.changed.notify_one();
+            }
+        });
 
         Self {
-            state,
-            wake,
-            thread_waiter,
+            shared,
+            clock_observer,
+            thread: Mutex::default(),
         }
     }
 
-    /// Register a timer with the scheduler and arm its first deadline.
-    ///
-    /// Reads the timer's period and time-until-next-call from rcl, inserts an
-    /// entry plus a heap node, wakes the waiter thread, and returns a
-    /// [`TimerSchedulerNotify`] the caller stores on the timer so later
-    /// reset/cancel/drop can update the schedule.
-    pub(crate) fn register(&self, reg: TimerRegistration) -> TimerSchedulerNotify {
-        let period = read_period(&reg.rcl_timer);
-        let deadline = next_deadline(&reg.rcl_timer);
+    /// Signal `source` whenever the alarm is due.
+    pub(super) fn register(&self, alarm: Alarm, source: &Arc<Source>) {
+        if matches!(alarm.clock.clock_type(), ClockType::RosTime) {
+            alarm.clock.add_observer(&self.clock_observer);
+        }
 
-        let mut state = self.state.lock().unwrap();
-        let timer_id = state.allocate_timer_id();
+        let id = {
+            let mut state = self.shared.lock();
+            if state.is_shutdown {
+                return;
+            }
 
-        // Store the timer
-        state
-            .entries
-            .insert(timer_id, TimerEntry::new(&reg, period, deadline));
+            state.last_id += 1;
+            let id = state.last_id;
+            let entry = Entry {
+                alarm: Arc::new((alarm.kind, alarm.clock)),
+                source: Arc::downgrade(source),
+                version: 0,
+            };
+            state.entries.insert(id, entry);
 
-        // Store the next deadline
-        state.heap.push(HeapKey { deadline, timer_id });
-        bump_generation(&mut state, &self.wake);
+            id
+        };
 
-        TimerSchedulerNotify {
-            rcl_timer: reg.rcl_timer,
-            timer_id,
-            state: Arc::clone(&self.state),
-            wake: Arc::clone(&self.wake),
+        // Nothing can change the alarm before this, because its owner is still being
+        // created.
+        let _ = alarm
+            .handle
+            .registration
+            .set((Arc::downgrade(&self.shared), id));
+
+        self.shared.lock().check_soon(id);
+        self.shared.changed.notify_one();
+        self.start_thread();
+    }
+
+    fn start_thread(&self) {
+        let mut thread = self.thread.lock().unwrap();
+        // A shutdown sets the flag before it takes the thread, so it either finds the new
+        // thread or is seen here.
+        if thread.is_some() || self.shared.lock().is_shutdown {
+            return;
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let result = thread::Builder::new()
+            .name("rclrs-timers".into())
+            .spawn(move || shared.run());
+
+        match result {
+            Ok(handle) => *thread = Some(handle),
+            Err(err) => log_error!(
+                "rclrs.executor.tokio_executor",
+                "Unable to start the timer thread, so timers will not run: {err}",
+            ),
+        }
+    }
+
+    /// Stop the thread and wait for it.
+    pub(super) fn shutdown(&self) {
+        // The condition variable belongs to the same lock, so the thread cannot miss
+        // this between checking the flag and going to sleep.
+        self.shared.lock().is_shutdown = true;
+        self.shared.changed.notify_one();
+
+        let handle = self.thread.lock().unwrap().take();
+        if let Some(handle) = handle {
+            // The thread itself can end up dropping the last reference to an executor.
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
         }
     }
 }
 
 impl Drop for TimerScheduler {
-    /// Signal shutdown, wake the waiter thread, and join it.
     fn drop(&mut self) {
-        self.wake.shutdown.store(true, Ordering::Release);
-        self.wake.condvar.notify_all();
-        if let Some(handle) = self.thread_waiter.take() {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
-/// Per-timer handle into the scheduler, stored on the timer itself.
-///
-/// Lets a timer's [`reset`][crate::TimerState::reset],
-/// [`cancel`][crate::TimerState::cancel], and `Drop` update the shared schedule
-/// (re-arm, remove from the heap, or drop the entry) and wake the waiter thread.
-#[derive(Clone)]
-pub(crate) struct TimerSchedulerNotify {
-    /// The timer this handle controls, used to re-read its next deadline.
-    rcl_timer: Arc<Mutex<rcl_timer_t>>,
-
-    /// Key into [`TimerSchedulerState::entries`].
-    timer_id: u64,
-
-    /// Shared scheduler state (heap + table).
-    state: Arc<Mutex<TimerSchedulerState>>,
-
-    /// Wakeup signaling for the waiter thread.
-    wake: Arc<SharedWake>,
-}
-
-impl TimerSchedulerNotify {
-    /// Re-seed this timer's deadline from rcl and wake the waiter.
-    ///
-    /// Used by `reset()` to re-arm a (possibly cancelled) timer: it recomputes
-    /// the deadline, pushes a fresh heap node, and bumps the generation.
-    pub(crate) fn reschedule(&self) {
-        let deadline = next_deadline(&self.rcl_timer);
-        let mut state = self.state.lock().unwrap();
-        if state.schedule_at(self.timer_id, deadline) {
-            bump_generation(&mut state, &self.wake);
-        }
-    }
-
-    /// Remove this timer from the wait heap until it is rescheduled.
-    ///
-    /// Used by `cancel()`: the entry is kept (so a later `reset()` can re-arm it)
-    /// but marked out-of-heap so any stale heap node is ignored.
-    pub(crate) fn unschedule(&self) {
-        let mut state = self.state.lock().unwrap();
-        let Some(entry) = state.entries.get_mut(&self.timer_id) else {
-            return;
-        };
-        entry.in_heap = false;
-        bump_generation(&mut state, &self.wake);
-    }
-
-    /// Drop this timer's entry entirely. Called when the timer is dropped so a
-    /// cancelled (and therefore heap-less) timer does not leak its entry.
-    pub(crate) fn remove(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.entries.remove(&self.timer_id).is_some() {
-            bump_generation(&mut state, &self.wake);
-        }
-    }
-}
-
-/// Registration inputs cloned from a worker entity at `add_to_wait_set` time.
-///
-/// Carries everything the scheduler needs to pace a timer and deliver its ticks
-/// to the owning worker.
-pub(crate) struct TimerRegistration {
-    /// The rcl timer to pace.
-    pub rcl_timer: Arc<Mutex<rcl_timer_t>>,
-
-    /// Readiness dispatch shared with the owning worker entity; ticks are
-    /// delivered through it (notification-combining + outstanding accounting).
-    pub dispatch: Arc<EntityDispatch>,
-
-    /// False once the entity is being torn down; tells the scheduler to drop it.
-    pub in_use: Arc<AtomicBool>,
-}
-
-/// Shared scheduler state guarded by a single mutex.
+/// Shared between the thread and everyone who wants to tell it something.
 #[derive(Default)]
-struct TimerSchedulerState {
-    /// Min-heap (via [`HeapKey`]'s reversed ordering) of next deadlines. May hold
-    /// stale nodes; staleness is detected against [`TimerEntry`] when popped.
-    heap: BinaryHeap<HeapKey>,
-
-    /// All registered timers, keyed by id.
-    entries: HashMap<u64, TimerEntry>,
-
-    /// Monotonic id allocator for new timers.
-    next_timer_id: u64,
-
-    /// Version stamp of the state, bumped on every change the waiter cares about
-    /// so it can re-evaluate and not lose a wakeup. See the module-level doc.
-    generation: u64,
+struct Shared {
+    state: Mutex<State>,
+    changed: Condvar,
 }
 
-impl TimerSchedulerState {
-    /// Allocate a fresh, unique timer id.
-    fn allocate_timer_id(&mut self) -> u64 {
-        let id = self.next_timer_id;
-        self.next_timer_id += 1;
-        id
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap()
     }
 
-    /// Arm `timer_id` to fire at `deadline`: update its entry and push a heap
-    /// node for it. Returns `false` (a no-op) if the timer has no entry. Does not
-    /// bump the generation — the caller wakes the waiter thread when appropriate.
-    fn schedule_at(&mut self, timer_id: u64, deadline: Instant) -> bool {
-        let Some(entry) = self.entries.get_mut(&timer_id) else {
-            return false;
-        };
-        entry.deadline = deadline;
-        entry.in_heap = true;
-        self.heap.push(HeapKey { deadline, timer_id });
-        true
-    }
-}
+    /// The timer thread.
+    fn run(&self) {
+        #[cfg(windows)]
+        let _timer_resolution = WindowsTimerResolution::raise();
+        #[cfg(target_os = "linux")]
+        minimize_timer_slack();
 
-/// The scheduler's record for one timer.
-struct TimerEntry {
-    /// The rcl timer, re-read each time it becomes due.
-    rcl_timer: Arc<Mutex<rcl_timer_t>>,
-
-    /// Cached period, used to advance the deadline without an rcl round-trip.
-    period: Duration,
-
-    /// The authoritative next deadline for this timer.
-    deadline: Instant,
-
-    /// Readiness dispatch to the owning worker entity: ticks are delivered
-    /// through it (notification-combining + outstanding accounting).
-    dispatch: Arc<EntityDispatch>,
-
-    /// False once the entity is torn down.
-    in_use: Arc<AtomicBool>,
-
-    /// Whether a heap node with `deadline` is still authoritative. Lets the
-    /// scheduler invalidate heap nodes lazily (mark, don't remove).
-    in_heap: bool,
-}
-
-impl TimerEntry {
-    /// Build an entry for a freshly registered timer, armed at `deadline` and
-    /// marked present in the heap.
-    fn new(reg: &TimerRegistration, period: Duration, deadline: Instant) -> Self {
-        Self {
-            rcl_timer: Arc::clone(&reg.rcl_timer),
-            period,
-            deadline,
-            dispatch: Arc::clone(&reg.dispatch),
-            in_use: Arc::clone(&reg.in_use),
-            in_heap: true,
-        }
-    }
-}
-
-/// A node in the deadline heap: the timer id tagged with the deadline it was
-/// pushed for. Compared so the heap behaves as a min-heap on `deadline`.
-struct HeapKey {
-    deadline: Instant,
-    timer_id: u64,
-}
-
-impl Clone for HeapKey {
-    fn clone(&self) -> Self {
-        Self {
-            deadline: self.deadline,
-            timer_id: self.timer_id,
-        }
-    }
-}
-
-impl PartialEq for HeapKey {
-    fn eq(&self, other: &Self) -> bool {
-        self.deadline == other.deadline && self.timer_id == other.timer_id
-    }
-}
-
-impl Eq for HeapKey {}
-
-impl PartialOrd for HeapKey {
-    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for HeapKey {
-    fn cmp(&self, other: &Self) -> CmpOrdering {
-        // Earliest deadline at the top of the max-heap.
-        other
-            .deadline
-            .cmp(&self.deadline)
-            .then_with(|| other.timer_id.cmp(&self.timer_id))
-    }
-}
-
-/// Wakeup and shutdown signaling between producers (register/notify/drop) and
-/// the waiter thread.
-#[derive(Default)]
-struct SharedWake {
-    /// Set on drop; the waiter thread exits when it observes this.
-    shutdown: AtomicBool,
-
-    /// Mirror of [`TimerSchedulerState::generation`] used for the condvar wait.
-    generation: Mutex<u64>,
-
-    /// Signaled on every generation bump and on shutdown.
-    condvar: Condvar,
-}
-
-/// Snapshot of an rcl timer's state, read together under the timer lock.
-struct TimerRclStatus {
-    canceled: bool,
-    ready: bool,
-    time_until_next: Duration,
-}
-
-/// Bump the generation (under the state lock) and signal the waiter thread.
-///
-/// The generation mirror in [`SharedWake`] lets the waiter detect that state
-/// changed between releasing the state lock and starting its condvar wait,
-/// avoiding a lost wakeup.
-fn bump_generation(state: &mut TimerSchedulerState, wake: &SharedWake) {
-    state.generation = state.generation.wrapping_add(1);
-    *wake.generation.lock().unwrap() = state.generation;
-    wake.condvar.notify_all();
-}
-
-/// Spawn the named waiter thread that drives the scheduler.
-fn spawn_thread_waiter(
-    state: Arc<Mutex<TimerSchedulerState>>,
-    wake: Arc<SharedWake>,
-) -> JoinHandle<()> {
-    thread::Builder::new()
-        .name("rclrs-timer-scheduler".into())
-        .spawn(move || run_thread_waiter(state, wake))
-        .expect("failed to spawn timer scheduler thread")
-}
-
-/// The waiter thread's main loop: sleep until the earliest deadline (or until
-/// woken by a generation bump/shutdown), then fire due timers.
-fn run_thread_waiter(state: Arc<Mutex<TimerSchedulerState>>, wake: Arc<SharedWake>) {
-    #[cfg(windows)]
-    let _timer_resolution = WindowsTimerResolution::raise();
-
-    loop {
-        if wake.shutdown.load(Ordering::Acquire) {
-            return;
-        }
-
-        let (next_deadline, generation) = {
-            let inner = state.lock().unwrap();
-            (inner.heap.peek().map(|k| k.deadline), inner.generation)
-        };
-
-        // Wait under the generation lock, guarding against a lost wakeup: if a
-        // producer bumped the generation between our (released) state read and
-        // acquiring this lock, skip the wait and re-evaluate immediately.
-        match next_deadline {
-            None => {
-                let guard = wake.generation.lock().unwrap();
-
-                if *guard == generation {
-                    let _ = wake.condvar.wait(guard).ok();
-                }
-            }
-            Some(deadline) => {
-                let now = Instant::now();
-
-                if deadline > now {
-                    let guard = wake.generation.lock().unwrap();
-
-                    if *guard != generation {
-                        continue;
-                    }
-
-                    let (_guard, timeout) =
-                        wake.condvar.wait_timeout(guard, deadline - now).unwrap();
-
-                    if !timeout.timed_out() {
-                        continue;
-                    }
-                }
-                process_due_timers(&state, &wake, generation);
-            }
-        }
-    }
-}
-
-/// Drain every timer whose deadline has passed, enqueueing ticks and advancing
-/// (or removing) each entry.
-///
-/// For each due timer it re-reads rcl to decide what to do: drop a torn-down
-/// timer, leave a cancelled one as a tombstone, re-arm one that is not actually
-/// ready yet, drop a tick when the worker is behind, or enqueue a tick and
-/// advance by one period. `seen_generation` lets it bail out if the state was
-/// mutated concurrently.
-fn process_due_timers(
-    state: &Arc<Mutex<TimerSchedulerState>>,
-    wake: &Arc<SharedWake>,
-    seen_generation: u64,
-) {
-    let now = Instant::now();
-    loop {
-        if wake.shutdown.load(Ordering::Acquire) {
-            return;
-        }
-
-        let head = {
-            let inner = state.lock().unwrap();
-            inner.heap.peek().cloned()
-        };
-
-        let Some(head) = head else {
-            break;
-        };
-
-        if head.deadline > now {
-            break;
-        }
-
-        let mut reschedule = None;
-        let mut remove = false;
-
-        {
-            let mut inner = state.lock().unwrap();
-            if inner.generation != seen_generation {
-                break;
+        let mut state = self.lock();
+        while !state.is_shutdown {
+            if std::mem::take(&mut state.is_clock_changed) {
+                state.check_all_soon();
             }
 
-            inner.heap.pop();
-            let Some(entry) = inner.entries.get_mut(&head.timer_id) else {
+            let now = Instant::now();
+            if let Some((id, entry)) = state.pop_due(now) {
+                // Release the lock, because this takes the locks of the timer and clock.
+                drop(state);
+                let next = entry.check();
+                state = self.lock();
+                state.schedule(id, entry.version, next);
                 continue;
+            }
+
+            state = match state.next_deadline() {
+                Some(deadline) => {
+                    let timeout = deadline.saturating_duration_since(now);
+                    self.changed.wait_timeout(state, timeout).unwrap().0
+                }
+                None => self.changed.wait(state).unwrap(),
             };
-
-            if !entry.in_heap || entry.deadline != head.deadline {
-                continue;
-            }
-            entry.in_heap = false;
-
-            if !entry.in_use.load(Ordering::Acquire) {
-                remove = true;
-            } else {
-                let status = read_timer_status(&entry.rcl_timer);
-                if status.canceled {
-                    // Tombstone: keep the entry (out of the heap) so reset() can re-arm.
-                } else if !status.ready {
-                    reschedule = Some(Instant::now() + status.time_until_next);
-                } else if entry.dispatch.is_scheduled() {
-                    // Worker is behind: drop this tick without growing `pending`.
-                    reschedule = Some(entry.deadline + entry.period);
-                } else if !entry.dispatch.notify(1) {
-                    // Worker's mailbox is closed: drop the timer.
-                    remove = true;
-                } else {
-                    reschedule = Some(entry.deadline + entry.period);
-                }
-            }
-
-            if remove {
-                inner.entries.remove(&head.timer_id);
-            } else if let Some(dl) = reschedule {
-                inner.schedule_at(head.timer_id, dl);
-            }
         }
     }
 }
 
-/// Read the timer's configured period, defaulting to 1 ms on error.
-fn read_period(rcl_timer: &Arc<Mutex<rcl_timer_t>>) -> Duration {
-    let timer = rcl_timer.lock().unwrap();
-    let mut period_ns: i64 = 0;
-    // SAFETY: handle valid and locked.
-    let ret = unsafe { rcl_timer_get_period(&*timer, &mut period_ns) };
-    ret.ok()
-        .ok()
-        .map(|()| Duration::from_nanos(period_ns.max(0) as u64))
-        .unwrap_or(Duration::from_millis(1))
+/// Linux may wake a sleeping thread up to 50 us late by default, to combine wakeups. Ask
+/// it not to do that for the current thread.
+#[cfg(target_os = "linux")]
+fn minimize_timer_slack() {
+    use std::ffi::{c_int, c_ulong};
+
+    const PR_SET_TIMERSLACK: c_int = 29;
+    const ONE_NANOSECOND: c_ulong = 1;
+    const UNUSED: c_ulong = 0;
+
+    extern "C" {
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    // SAFETY: This option takes one `unsigned long` and only affects the current thread. A
+    // libc may read all four arguments whatever the option is, so they have to be there.
+    // If it fails, timers are just less precise.
+    unsafe { prctl(PR_SET_TIMERSLACK, ONE_NANOSECOND, UNUSED, UNUSED, UNUSED) };
 }
 
-/// Read just the time until the timer's next call (see [`read_timer_status`]).
-fn read_time_until_next_call(rcl_timer: &Arc<Mutex<rcl_timer_t>>) -> Duration {
-    read_timer_status(rcl_timer).time_until_next
+#[derive(Default)]
+struct State {
+    entries: HashMap<u64, Entry>,
+
+    /// Deadlines with the id and version of their entry. An entry that has a different
+    /// version by now made the deadline obsolete.
+    deadlines: BinaryHeap<Reverse<(Instant, u64, u64)>>,
+
+    last_id: u64,
+
+    /// Set after somebody set the time of a clock.
+    is_clock_changed: bool,
+
+    is_shutdown: bool,
 }
 
-/// The next absolute deadline for `rcl_timer`, derived from its current
-/// time-until-next-call. Used when (re)arming a timer.
-fn next_deadline(rcl_timer: &Arc<Mutex<rcl_timer_t>>) -> Instant {
-    Instant::now() + read_time_until_next_call(rcl_timer)
+impl State {
+    /// Make the thread check an alarm as soon as possible.
+    fn check_soon(&mut self, id: u64) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.version += 1;
+            let key = (Instant::now(), id, entry.version);
+            self.push(key);
+        }
+    }
+
+    /// Check every alarm whose clock may have changed.
+    fn check_all_soon(&mut self) {
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.alarm.1.clock_type(), ClockType::RosTime))
+            .map(|(id, _)| *id)
+            .collect();
+
+        for id in ids {
+            self.check_soon(id);
+        }
+    }
+
+    /// Record the result of a check, unless the alarm changed in the meantime.
+    fn schedule(&mut self, id: u64, version: u64, next: Next) {
+        if self.entries.get(&id).is_none_or(|e| e.version != version) {
+            return;
+        }
+
+        match next {
+            Next::At(deadline) => self.push((deadline, id, version)),
+            Next::WhenChanged => {}
+            Next::Never => {
+                self.entries.remove(&id);
+            }
+        }
+    }
+
+    fn push(&mut self, key: (Instant, u64, u64)) {
+        // Resetting a timer over and over leaves obsolete deadlines behind.
+        if self.deadlines.len() > 2 * self.entries.len() + 16 {
+            let entries = &self.entries;
+            self.deadlines.retain(|Reverse((_, id, version))| {
+                entries.get(id).is_some_and(|e| e.version == *version)
+            });
+        }
+
+        self.deadlines.push(Reverse(key));
+    }
+
+    /// Take the next alarm that has reached its deadline.
+    fn pop_due(&mut self, now: Instant) -> Option<(u64, Entry)> {
+        while let Some(Reverse((deadline, id, version))) = self.deadlines.peek().copied() {
+            let entry = self.entries.get(&id).filter(|e| e.version == version);
+            if entry.is_some() && deadline > now {
+                return None;
+            }
+
+            let entry = entry.cloned();
+            self.deadlines.pop();
+            if let Some(entry) = entry {
+                return Some((id, entry));
+            }
+        }
+
+        None
+    }
+
+    fn next_deadline(&self) -> Option<Instant> {
+        self.deadlines
+            .peek()
+            .map(|Reverse((deadline, ..))| *deadline)
+    }
 }
 
-/// Read cancellation/readiness/time-until-next together under the timer lock.
-///
-/// On error each field falls back conservatively: treated as canceled, not
-/// ready, and a 50 ms retry delay so a transiently failing timer is re-polled
-/// rather than busy-looped.
-fn read_timer_status(rcl_timer: &Arc<Mutex<rcl_timer_t>>) -> TimerRclStatus {
-    let timer = rcl_timer.lock().unwrap();
+/// An alarm that the scheduler knows about.
+#[derive(Clone)]
+struct Entry {
+    alarm: Arc<(AlarmKind, Clock)>,
+    /// Weak, because the entity owns the source and may be dropped at any time.
+    source: Weak<Source>,
+    /// Changes whenever a deadline that was computed before is obsolete.
+    version: u64,
+}
 
-    let mut canceled = false;
-    // SAFETY: handle valid and locked.
-    let canceled = unsafe { rcl_timer_is_canceled(&*timer, &mut canceled) }
-        .ok()
-        .map(|()| canceled)
-        .unwrap_or(true);
-
-    let mut ready = false;
-    // SAFETY: handle valid and locked.
-    let ready = unsafe { rcl_timer_is_ready(&*timer, &mut ready) }
-        .ok()
-        .map(|()| ready)
-        .unwrap_or(false);
-
-    let mut value: i64 = 0;
-    // SAFETY: handle valid and locked.
-    let time_until_next =
-        match unsafe { rcl_timer_get_time_until_next_call(&*timer, &mut value) }.ok() {
-            Ok(()) if value > 0 => Duration::from_nanos(value as u64),
-            Ok(()) => Duration::ZERO,
-            Err(_) => Duration::from_millis(50),
+impl Entry {
+    /// Signal the pump if the alarm is due, and find out when to check again.
+    fn check(&self) -> Next {
+        let Some(source) = self.source.upgrade() else {
+            return Next::Never;
         };
 
-    TimerRclStatus {
-        canceled,
-        ready,
-        time_until_next,
+        let (kind, clock) = &*self.alarm;
+        let status = match kind {
+            AlarmKind::Timer(timer) => TimerStatus::read(&timer.lock().unwrap()),
+            AlarmKind::Deadline(next) => Ok(next().map(|deadline| TimerStatus {
+                remaining: deadline.saturating_sub(clock.now().nsec),
+                period: None,
+            })),
+        };
+
+        let status = match status {
+            Ok(Some(status)) => status,
+            // A canceled timer, or no deadline at the moment.
+            Ok(None) => return Next::WhenChanged,
+            Err(_) => return Next::At(Instant::now() + RETRY_AFTER_ERROR),
+        };
+
+        let is_overridden = clock.is_overridden();
+        if status.period == Some(0) {
+            source.set_always_due();
+        }
+
+        if status.remaining <= 0 {
+            if is_overridden {
+                // The clock may stand still from now on, so this could be the last
+                // check. Do not skip it, even if the callback is running.
+                source.signal(1);
+            } else {
+                source.signal_if_idle();
+            }
+        }
+
+        if is_overridden {
+            return Next::WhenChanged;
+        }
+
+        let wait = match status.wait() {
+            Some(wait) if matches!(clock.clock_type(), ClockType::SteadyTime) => wait,
+            Some(wait) => wait.min(SYSTEM_CLOCK_POLL),
+            None => return Next::WhenChanged,
+        };
+
+        Next::At(Instant::now() + wait)
+    }
+}
+
+/// When an alarm has to be checked again.
+enum Next {
+    At(Instant),
+    /// Only after its owner or its clock reports a change.
+    WhenChanged,
+    /// The entity is gone.
+    Never,
+}
+
+struct TimerStatus {
+    /// Nanoseconds until the deadline, negative if it is in the past.
+    remaining: i64,
+    /// `None` if there is only one deadline.
+    period: Option<i64>,
+}
+
+impl TimerStatus {
+    /// Returns `None` if the timer is canceled.
+    fn read(timer: &rcl_timer_t) -> Result<Option<Self>, RclrsError> {
+        let mut is_canceled = false;
+        let mut remaining = 0;
+        let mut period = 0;
+        // SAFETY: The timer is locked and was initialized. If it was finalized since then,
+        // rcl notices and returns an error. The outputs outlive the calls.
+        unsafe {
+            rcl_timer_is_canceled(timer, &mut is_canceled).ok()?;
+            if is_canceled {
+                return Ok(None);
+            }
+
+            rcl_timer_get_time_until_next_call(timer, &mut remaining).ok()?;
+            rcl_timer_get_period(timer, &mut period).ok()?;
+        }
+
+        Ok(Some(Self {
+            remaining,
+            period: Some(period),
+        }))
+    }
+
+    /// How long to wait for the next deadline that is still in the future. Periods that
+    /// were missed are skipped. Returns `None` if there is no such deadline.
+    fn wait(&self) -> Option<Duration> {
+        if self.remaining > 0 {
+            return Some(Duration::from_nanos(self.remaining as u64));
+        }
+
+        // A timer without a period is always due. Its pump keeps running it.
+        let period = self.period.filter(|period| *period > 0)?;
+        let late = self.remaining.checked_neg().unwrap_or(i64::MAX);
+
+        Some(Duration::from_nanos((period - late % period) as u64))
     }
 }
 
@@ -591,5 +503,54 @@ impl Drop for WindowsTimerResolution {
                 timeEndPeriod(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wait(remaining: i64, period: Option<i64>) -> Option<u128> {
+        let status = TimerStatus { remaining, period };
+
+        status.wait().map(|wait| wait.as_nanos())
+    }
+
+    #[test]
+    fn next_deadline_is_a_multiple_of_the_period() {
+        assert_eq!(wait(30, Some(100)), Some(30));
+        assert_eq!(wait(0, Some(100)), Some(100));
+        assert_eq!(wait(-30, Some(100)), Some(70));
+        assert_eq!(wait(-100, Some(100)), Some(100));
+        assert_eq!(wait(-12345, Some(100)), Some(55));
+        assert_eq!(wait(i64::MIN, Some(100)), Some(93));
+    }
+
+    #[test]
+    fn no_deadline_without_a_period() {
+        assert_eq!(wait(-1, Some(0)), None);
+        assert_eq!(wait(-1, None), None);
+        assert_eq!(wait(5, Some(0)), Some(5));
+    }
+
+    #[test]
+    fn obsolete_deadlines_do_not_accumulate() {
+        let mut state = State::default();
+        for id in 0..10 {
+            let entry = Entry {
+                alarm: Arc::new((AlarmKind::Deadline(Box::new(|| None)), Clock::steady())),
+                source: Weak::new(),
+                version: 0,
+            };
+            state.entries.insert(id, entry);
+        }
+
+        for i in 0..10_000 {
+            state.check_soon(i % 10);
+        }
+
+        assert!(state.deadlines.len() < 50, "{}", state.deadlines.len());
+        let due = std::iter::from_fn(|| state.pop_due(Instant::now()));
+        assert_eq!(due.count(), 10);
     }
 }

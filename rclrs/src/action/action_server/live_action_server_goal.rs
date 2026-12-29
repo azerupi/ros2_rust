@@ -232,6 +232,9 @@ impl<A: Action> LiveActionServerGoal<A> {
             rcl_action_notify_goal_done(&*self.server.lock())
         }
         .ok()?;
+        self.server
+            .expirations
+            .goal_ended(self.server.clock.now().nsec);
 
         Ok(())
     }
