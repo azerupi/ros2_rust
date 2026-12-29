@@ -244,6 +244,28 @@ impl Default for ActionServerReady {
 }
 
 impl ActionServerReady {
+    pub(crate) const NONE: Self = Self {
+        goal_request: false,
+        cancel_request: false,
+        result_request: false,
+        goal_expired: false,
+    };
+
+    pub(crate) const GOAL_REQUEST: Self = Self {
+        goal_request: true,
+        ..Self::NONE
+    };
+
+    pub(crate) const CANCEL_REQUEST: Self = Self {
+        cancel_request: true,
+        ..Self::NONE
+    };
+
+    pub(crate) const RESULT_REQUEST: Self = Self {
+        result_request: true,
+        ..Self::NONE
+    };
+
     /// Check whether any primitives in an action server are ready to be processed.
     ///
     /// SAFETY: This calls a function which is not thread-safe. The wait set and
@@ -313,6 +335,39 @@ pub struct ActionClientReady {
 }
 
 impl ActionClientReady {
+    pub(crate) const NONE: Self = Self {
+        feedback: false,
+        status: false,
+        goal_response: false,
+        cancel_response: false,
+        result_response: false,
+    };
+
+    pub(crate) const FEEDBACK: Self = Self {
+        feedback: true,
+        ..Self::NONE
+    };
+
+    pub(crate) const STATUS: Self = Self {
+        status: true,
+        ..Self::NONE
+    };
+
+    pub(crate) const GOAL_RESPONSE: Self = Self {
+        goal_response: true,
+        ..Self::NONE
+    };
+
+    pub(crate) const CANCEL_RESPONSE: Self = Self {
+        cancel_response: true,
+        ..Self::NONE
+    };
+
+    pub(crate) const RESULT_RESPONSE: Self = Self {
+        result_response: true,
+        ..Self::NONE
+    };
+
     pub(crate) unsafe fn check(
         wait_set: &rcl_wait_set_t,
         action_client: MutexGuard<rcl_action_client_t>,

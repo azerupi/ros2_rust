@@ -39,8 +39,8 @@ use tokio::{
 
 use super::spin::{catch_unwind, poll_once, ExecutorShared, Panic, PassTicket, Phase};
 use crate::{
-    log_error, worker::run_activity_listeners, Execution, OnReadyHandle, PayloadTask,
-    RclPrimitiveKind, ReadyKind, Waitable, WeakActivityListener,
+    log_error, worker::run_activity_listeners, ActionClientReady, ActionServerReady, Execution,
+    OnReadyHandle, PayloadTask, RclPrimitiveKind, ReadyKind, Waitable, WeakActivityListener,
 };
 
 /// How many callbacks one source may run before the others get a turn, and how many a
@@ -848,13 +848,28 @@ impl Source {
 
     /// The sources that a primitive consists of.
     fn kinds(kind: RclPrimitiveKind) -> &'static [(ReadyKind, SourceKind)] {
+        use ReadyKind::{ActionClient, ActionServer, Basic};
+        use SourceKind::{Alarm, Request, Topic};
+
         match kind {
-            RclPrimitiveKind::Subscription => &[(ReadyKind::Basic, SourceKind::Topic)],
+            RclPrimitiveKind::Subscription => &[(Basic, Topic)],
             RclPrimitiveKind::Client | RclPrimitiveKind::Service | RclPrimitiveKind::Event => {
-                &[(ReadyKind::Basic, SourceKind::Request)]
+                &[(Basic, Request)]
             }
-            RclPrimitiveKind::Timer => &[(ReadyKind::Basic, SourceKind::Alarm)],
-            _ => &[],
+            RclPrimitiveKind::Timer => &[(Basic, Alarm)],
+            RclPrimitiveKind::GuardCondition => &[],
+            RclPrimitiveKind::ActionServer => &[
+                (ActionServer(ActionServerReady::GOAL_REQUEST), Request),
+                (ActionServer(ActionServerReady::CANCEL_REQUEST), Request),
+                (ActionServer(ActionServerReady::RESULT_REQUEST), Request),
+            ],
+            RclPrimitiveKind::ActionClient => &[
+                (ActionClient(ActionClientReady::FEEDBACK), Topic),
+                (ActionClient(ActionClientReady::STATUS), Topic),
+                (ActionClient(ActionClientReady::GOAL_RESPONSE), Request),
+                (ActionClient(ActionClientReady::CANCEL_RESPONSE), Request),
+                (ActionClient(ActionClientReady::RESULT_RESPONSE), Request),
+            ],
         }
     }
 
