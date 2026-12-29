@@ -39,7 +39,7 @@ use tokio::runtime::{Handle, Runtime, RuntimeFlavor};
 
 use pump::PumpShared;
 use spin::{ExecutorShared, Outcome, Panic};
-pub(crate) use timer_scheduler::{Alarm, AlarmHandle};
+pub(crate) use timer_scheduler::{Alarm, AlarmHandle, AlarmKind};
 
 use super::Executor;
 use crate::{

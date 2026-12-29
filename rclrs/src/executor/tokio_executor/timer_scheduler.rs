@@ -1,7 +1,7 @@
 //! One thread per executor that tells pumps when a timer is due.
 //!
-//! The middleware has no callback for timers. rcl stays the only source of truth for
-//! them: this thread keeps a deadline for each one, and when that is reached it asks
+//! The middleware has no callback for timers, nor for the time at which an action server
+//! forgets a goal. rcl stays the only source of truth for timers: this thread keeps a deadline for each one, and when that is reached it asks
 //! rcl whether the timer is really due. If so, it signals the pump and moves on to the
 //! next period, without waiting for the callback. A tick that comes while the callback
 //! of the previous one is still queued or running is skipped.
@@ -43,11 +43,18 @@ const RETRY_AFTER_ERROR: Duration = Duration::from_millis(50);
 /// Something that becomes ready at a point in time. See
 /// [`RclPrimitive::alarm`][crate::RclPrimitive::alarm].
 pub(crate) struct Alarm {
-    pub(crate) timer: Arc<Mutex<rcl_timer_t>>,
+    pub(crate) kind: AlarmKind,
     /// The clock that the time refers to.
     pub(crate) clock: Clock,
     /// Lets the owner tell the scheduler about changes.
     pub(crate) handle: Arc<AlarmHandle>,
+}
+
+pub(crate) enum AlarmKind {
+    Timer(Arc<Mutex<rcl_timer_t>>),
+    /// Returns the next deadline in nanoseconds, if there is one. It has to return a
+    /// later one or `None` after the pump has handled it.
+    Deadline(Box<dyn Fn() -> Option<i64> + Send + Sync>),
 }
 
 /// Connects the owner of an alarm with the scheduler. It does nothing until the alarm
@@ -125,7 +132,7 @@ impl TimerScheduler {
             state.last_id += 1;
             let id = state.last_id;
             let entry = Entry {
-                timer: alarm.timer,
+                kind: Arc::new(alarm.kind),
                 clock: alarm.clock,
                 source: Arc::downgrade(source),
                 version: 0,
@@ -353,7 +360,7 @@ impl State {
 /// An alarm that the scheduler knows about.
 #[derive(Clone)]
 struct Entry {
-    timer: Arc<Mutex<rcl_timer_t>>,
+    kind: Arc<AlarmKind>,
     clock: Clock,
     /// Weak, because the entity owns the source and may be dropped at any time.
     source: Weak<Source>,
@@ -368,16 +375,23 @@ impl Entry {
             return Next::Never;
         };
 
-        let status = TimerStatus::read(&self.timer.lock().unwrap());
+        let status = match &*self.kind {
+            AlarmKind::Timer(timer) => TimerStatus::read(&timer.lock().unwrap()),
+            AlarmKind::Deadline(next) => Ok(next().map(|deadline| TimerStatus {
+                remaining: deadline.saturating_sub(self.clock.now().nsec),
+                period: None,
+            })),
+        };
+
         let status = match status {
             Ok(Some(status)) => status,
-            // The timer is canceled.
+            // A canceled timer, or no deadline at the moment.
             Ok(None) => return Next::WhenChanged,
             Err(_) => return Next::At(Instant::now() + RETRY_AFTER_ERROR),
         };
 
         let is_overridden = self.clock.is_overridden();
-        if status.period == 0 {
+        if status.period == Some(0) {
             source.set_always_due();
         }
 
@@ -417,7 +431,8 @@ enum Next {
 struct TimerStatus {
     /// Nanoseconds until the deadline, negative if it is in the past.
     remaining: i64,
-    period: i64,
+    /// `None` if there is only one deadline.
+    period: Option<i64>,
 }
 
 impl TimerStatus {
@@ -438,7 +453,10 @@ impl TimerStatus {
             rcl_timer_get_period(timer, &mut period).ok()?;
         }
 
-        Ok(Some(Self { remaining, period }))
+        Ok(Some(Self {
+            remaining,
+            period: Some(period),
+        }))
     }
 
     /// How long to wait for the next deadline that is still in the future. Periods that
@@ -449,7 +467,7 @@ impl TimerStatus {
         }
 
         // A timer without a period is always due. Its pump keeps running it.
-        let period = Some(self.period).filter(|period| *period > 0)?;
+        let period = self.period.filter(|period| *period > 0)?;
         let late = self.remaining.checked_neg().unwrap_or(i64::MAX);
 
         Some(Duration::from_nanos((period - late % period) as u64))
@@ -494,7 +512,6 @@ impl Drop for WindowsTimerResolution {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rcl_bindings::rcl_get_zero_initialized_timer;
 
     #[test]
     fn next_deadline_is_a_multiple_of_the_period() {
@@ -510,7 +527,11 @@ mod tests {
         ];
 
         for (remaining, period, expected) in cases {
-            let wait = TimerStatus { remaining, period }.wait();
+            let status = TimerStatus {
+                remaining,
+                period: Some(period),
+            };
+            let wait = status.wait();
             let expected = expected.map(Duration::from_nanos);
             assert_eq!(wait, expected, "{remaining} {period}");
         }
@@ -520,10 +541,8 @@ mod tests {
     fn obsolete_deadlines_do_not_accumulate() {
         let mut state = State::default();
         for id in 0..10 {
-            // SAFETY: This does not have any requirements.
-            let timer = unsafe { rcl_get_zero_initialized_timer() };
             let entry = Entry {
-                timer: Arc::new(Mutex::new(timer)),
+                kind: Arc::new(AlarmKind::Deadline(Box::new(|| None))),
                 clock: Clock::steady(),
                 source: Weak::new(),
                 version: 0,

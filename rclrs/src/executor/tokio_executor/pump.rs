@@ -862,6 +862,7 @@ impl Source {
                 (ActionServer(ActionServerReady::GOAL_REQUEST), Request),
                 (ActionServer(ActionServerReady::CANCEL_REQUEST), Request),
                 (ActionServer(ActionServerReady::RESULT_REQUEST), Request),
+                (ActionServer(ActionServerReady::GOAL_EXPIRED), Alarm),
             ],
             RclPrimitiveKind::ActionClient => &[
                 (ActionClient(ActionClientReady::FEEDBACK), Topic),

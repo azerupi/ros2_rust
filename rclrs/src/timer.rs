@@ -531,7 +531,7 @@ impl<Scope: WorkScope> RclPrimitive for TimerExecutable<Scope> {
     #[allow(private_interfaces)]
     fn alarm(&self) -> Option<crate::executor::Alarm> {
         Some(crate::executor::Alarm {
-            timer: Arc::clone(&self.handle.rcl_timer),
+            kind: crate::executor::AlarmKind::Timer(Arc::clone(&self.handle.rcl_timer)),
             clock: self.handle.clock.clone(),
             handle: Arc::clone(&self.handle.alarm),
         })
