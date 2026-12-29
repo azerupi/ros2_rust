@@ -13,7 +13,7 @@ use super::{
     MessageStructure, MessageTypeName,
 };
 use crate::{
-    rcl_bindings::*, MessageInfo, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle,
+    rcl_bindings::*, CallbackSlot, MessageInfo, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle,
     RclPrimitiveKind, RclrsError, RclrsErrorFilter, ReadyKind, SubscriptionHandle,
     SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
     ENTITY_LIFECYCLE_MUTEX,
@@ -47,7 +47,7 @@ pub type WorkerDynamicSubscription<Payload> = Arc<DynamicSubscriptionState<Worke
 
 struct DynamicSubscriptionExecutable<Payload> {
     handle: Arc<SubscriptionHandle>,
-    callback: Arc<Mutex<DynamicSubscriptionCallback<Payload>>>,
+    callback: Arc<CallbackSlot<DynamicSubscriptionCallback<Payload>>>,
     commands: Arc<WorkerCommands>,
     metadata: Arc<DynamicMessageMetadata>,
 }
@@ -223,10 +223,11 @@ impl<Payload: 'static> RclPrimitive for DynamicSubscriptionExecutable<Payload> {
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self, payload, &self.commands)
+        let Some(mut callback) = self.callback.take() else {
+            return Ok(());
+        };
+
+        callback.execute(&self, payload, &self.commands)
     }
 
     fn kind(&self) -> RclPrimitiveKind {
@@ -245,13 +246,11 @@ where
 {
     /// This handle is used to access the data that rcl holds for this subscription.
     handle: Arc<SubscriptionHandle>,
-    /// This allows us to replace the callback in the subscription task.
-    ///
-    /// Holding onto this sender will keep the subscription task alive. Once
-    /// this sender is dropped, the subscription task will end itself.
+    /// The callback, shared with the primitive in the executor so that it can be
+    /// replaced here.
     // TODO(luca) Expose an API to update the callback at runtime
     #[allow(unused)]
-    callback: Arc<Mutex<DynamicSubscriptionCallback<Scope::Payload>>>,
+    callback: Arc<CallbackSlot<DynamicSubscriptionCallback<Scope::Payload>>>,
     /// Holding onto this keeps the waiter for this subscription alive in the
     /// wait set of the executor.
     #[allow(unused)]
@@ -331,7 +330,7 @@ where
             node_handle: Arc::clone(node_handle),
         });
 
-        let callback = Arc::new(Mutex::new(callback.into()));
+        let callback = Arc::new(CallbackSlot::new(callback.into()));
         let metadata = Arc::new(metadata);
 
         let (waitable, lifecycle) = Waitable::new(

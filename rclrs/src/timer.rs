@@ -1,7 +1,8 @@
 use crate::{
-    clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*, Node,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind, ToLogParams, ToResult, Waitable,
-    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*,
+    CallbackSlot, Node, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind, ToLogParams,
+    ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    ENTITY_LIFECYCLE_MUTEX,
 };
 // TODO: fix me when the callback type is properly defined.
 // use std::fmt::Debug;
@@ -71,7 +72,7 @@ pub type WorkerTimer<Payload> = Arc<TimerState<Worker<Payload>>>;
 pub struct TimerState<Scope: WorkScope> {
     pub(crate) handle: Arc<TimerHandle>,
     /// The callback function that runs when the timer is due.
-    callback: Mutex<Option<AnyTimerCallback<Scope>>>,
+    callback: CallbackSlot<AnyTimerCallback<Scope>>,
     /// What was the last time lapse between calls to this timer
     last_elapse: Mutex<Duration>,
     /// We use Mutex<Option<>> here because we need to construct the TimerState object
@@ -237,7 +238,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
         &self,
         callback: AnyTimerCallback<Scope>,
     ) -> Option<AnyTimerCallback<Scope>> {
-        self.callback.lock().unwrap().replace(callback)
+        self.callback.set(callback)
     }
 
     /// Remove the callback from the timer.
@@ -322,7 +323,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
 
         let timer = Arc::new(TimerState {
             handle: Arc::new(TimerHandle { rcl_timer, clock }),
-            callback: Mutex::new(Some(callback)),
+            callback: CallbackSlot::new(callback),
             last_elapse: Mutex::new(Duration::ZERO),
             lifecycle: Mutex::default(),
             node,
@@ -347,6 +348,13 @@ impl<Scope: WorkScope> TimerState<Scope> {
     /// Force the timer to be called, even if it is not ready to be triggered yet.
     /// We could consider making this public, but the behavior may confuse users.
     fn call(self: &Arc<Self>, any_payload: &mut dyn Any) -> Result<(), RclrsError> {
+        let Some(payload) = any_payload.downcast_mut::<Scope::Payload>() else {
+            return Err(RclrsError::InvalidPayload {
+                expected: std::any::TypeId::of::<Scope::Payload>(),
+                received: (*any_payload).type_id(),
+            });
+        };
+
         // Keep track of the time elapsed since the last call. We need to run
         // this before we trigger rcl_call.
         let last_elapse = self.time_since_last_call().unwrap_or(Duration::ZERO);
@@ -356,7 +364,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
             log_error!("timer", "Unable to call timer: {err:?}",);
         }
 
-        let Some(callback) = self.callback.lock().unwrap().take() else {
+        let Some(mut callback) = self.callback.take() else {
             log_error!(
                 "timer".once(),
                 "Timer is missing its callback information. This should not \
@@ -365,25 +373,14 @@ impl<Scope: WorkScope> TimerState<Scope> {
             return Ok(());
         };
 
-        let Some(payload) = any_payload.downcast_mut::<Scope::Payload>() else {
-            return Err(RclrsError::InvalidPayload {
-                expected: std::any::TypeId::of::<Scope::Payload>(),
-                received: (*any_payload).type_id(),
-            });
-        };
-
-        match callback {
-            AnyTimerCallback::Repeating(mut callback) => {
-                callback(payload, self);
-                self.restore_callback(AnyTimerCallback::Repeating(callback).into());
-            }
-            AnyTimerCallback::OneShot(callback) => {
-                callback(payload, self);
-                self.restore_callback(AnyTimerCallback::Inert);
-            }
-            AnyTimerCallback::Inert => {
-                self.restore_callback(AnyTimerCallback::Inert);
-            }
+        // A repeating callback runs in place, so it goes back into the slot even if
+        // it panics. A one-shot callback leaves an inert timer behind.
+        if let AnyTimerCallback::Repeating(callback) = &mut *callback {
+            callback(payload, self);
+        } else if let AnyTimerCallback::OneShot(callback) =
+            std::mem::replace(&mut *callback, AnyTimerCallback::Inert)
+        {
+            callback(payload, self);
         }
 
         Ok(())
@@ -407,15 +404,6 @@ impl<Scope: WorkScope> TimerState<Scope> {
             rcl_timer_call(&mut *rcl_timer)
         }
         .ok()
-    }
-
-    /// Used by [`Timer::execute`] to restore the state of the callback if and
-    /// only if the user has not already set a new callback.
-    fn restore_callback(&self, callback: AnyTimerCallback<Scope>) {
-        let mut self_callback = self.callback.lock().unwrap();
-        if self_callback.is_none() {
-            *self_callback = Some(callback);
-        }
     }
 }
 

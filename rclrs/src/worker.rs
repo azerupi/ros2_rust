@@ -763,7 +763,10 @@ mod tests {
         msg::Empty as EmptyMsg,
         srv::{Empty as EmptySrv, Empty_Request, Empty_Response},
     };
-    use std::time::Duration;
+    use std::{
+        sync::{Arc, OnceLock},
+        time::Duration,
+    };
 
     #[derive(Default, Clone, Copy, Debug)]
     struct TestPayload {
@@ -833,5 +836,75 @@ mod tests {
         let payload = promise.try_recv().unwrap().unwrap();
         assert_eq!(payload.subscription_count, 1);
         assert_eq!(payload.service_count, 1);
+    }
+
+    /// Callbacks of a worker can replace themselves, and the new one gets the next item.
+    #[test]
+    fn worker_callbacks_can_replace_themselves() {
+        type Slot<T> = Arc<OnceLock<T>>;
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("replace_worker_callbacks").unwrap();
+        let worker = node.create_worker(Vec::<&str>::new());
+
+        let slot = Slot::<WorkerSubscription<EmptyMsg, Vec<&str>>>::default();
+        let slot_cb = Arc::clone(&slot);
+        let subscription = worker
+            .create_subscription(
+                "replace_worker_callbacks",
+                move |calls: &mut Vec<&str>, _: EmptyMsg| {
+                    calls.push("first message");
+                    slot_cb.get().unwrap().set_worker_callback(
+                        |calls: &mut Vec<&str>, _: EmptyMsg| calls.push("second message"),
+                    );
+                },
+            )
+            .unwrap();
+        let _ = slot.set(subscription);
+
+        let slot = Slot::<WorkerService<EmptySrv, Vec<&str>>>::default();
+        let slot_cb = Arc::clone(&slot);
+        let service = worker
+            .create_service::<EmptySrv, _>(
+                "replace_worker_callbacks",
+                move |calls: &mut Vec<&str>, _: Empty_Request| {
+                    calls.push("first request");
+                    slot_cb.get().unwrap().set_worker_callback(
+                        |calls: &mut Vec<&str>, _: Empty_Request| {
+                            calls.push("second request");
+                            Empty_Response::default()
+                        },
+                    );
+                    Empty_Response::default()
+                },
+            )
+            .unwrap();
+        let _ = slot.set(service);
+
+        let publisher = node.create_publisher("replace_worker_callbacks").unwrap();
+        let client = node
+            .create_client::<EmptySrv>("replace_worker_callbacks")
+            .unwrap();
+        for _ in 0..2 {
+            publisher.publish(EmptyMsg::default()).unwrap();
+            let _response: Promise<Empty_Response> = client.call(Empty_Request::default()).unwrap();
+        }
+
+        let calls = worker.listen_until(|calls| (calls.len() == 4).then(|| calls.clone()));
+        let (mut calls, notice) = executor.commands().create_notice(calls);
+        let options = SpinOptions::new().timeout(Duration::from_secs(5));
+        assert_eq!(executor.spin(options.until_promise_resolved(notice)), []);
+
+        let mut calls = calls.try_recv().unwrap().unwrap();
+        calls.sort();
+        assert_eq!(
+            calls,
+            [
+                "first message",
+                "first request",
+                "second message",
+                "second request"
+            ],
+        );
     }
 }
