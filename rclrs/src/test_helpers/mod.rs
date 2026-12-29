@@ -39,8 +39,32 @@ where
     true
 }
 
-/// A context with a domain that most likely no other test uses at the same time.
-#[cfg(feature = "tokio-executor")]
+/// Generate the tests `basic` and `tokio` for each function, in a module of the same name.
+/// The function gets the [`Executor`] as its argument.
+macro_rules! test_on_all_executors {
+    ($($test:ident),* $(,)?) => {$(
+        mod $test {
+            #[test]
+            fn basic() -> impl std::process::Termination {
+                use $crate::CreateBasicExecutor;
+
+                super::$test($crate::test_helpers::isolated_context().create_basic_executor())
+            }
+
+            #[cfg(feature = "tokio-executor")]
+            #[test]
+            fn tokio() -> impl std::process::Termination {
+                use $crate::CreateTokioExecutor;
+
+                super::$test($crate::test_helpers::isolated_context().create_tokio_executor())
+            }
+        }
+    )*};
+}
+pub(crate) use test_on_all_executors;
+
+/// A context with a domain that most likely no other test uses at the same time. The same
+/// test can run on several executors in parallel, and they must not hear each other.
 pub(crate) fn isolated_context() -> crate::Context {
     use crate::{Context, InitOptions};
     use std::sync::atomic::{AtomicUsize, Ordering};

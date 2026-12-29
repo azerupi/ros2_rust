@@ -3,8 +3,8 @@
 //! The middleware tells this executor when something is ready, instead of the executor
 //! asking a wait set. The work is spread over [pumps][pump]: Tokio tasks that each own
 //! a payload and run the callbacks of their entities one at a time. Every
-//! [`Worker`][crate::Worker] is one pump, and so is every node. Tokio decides which
-//! thread runs which pump.
+//! [`Worker`][crate::Worker] is one pump, and so is every entity that belongs directly
+//! to a node. Tokio decides which thread runs which pump.
 //!
 //! Callbacks only *start* while the executor is spinning, and none is running when spin
 //! returns. An async callback that is waiting for something at that moment continues like
@@ -124,6 +124,12 @@ impl ExecutorChannel for TokioExecutorChannel {
         })
     }
 
+    fn create_node_channel(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
+        Arc::new(TokioNodeChannel {
+            base: PumpShared::spawn(&self.shared, options.payload),
+        })
+    }
+
     fn wake_all_wait_sets(&self) {
         self.shared.wake();
     }
@@ -136,7 +142,7 @@ struct TokioWorkerChannel {
 
 impl WorkerChannel for TokioWorkerChannel {
     fn add_async_task(&self, f: BoxFuture<'static, ()>) {
-        self.pump.executor().handle().spawn(f);
+        self.pump.executor().spawn(f);
     }
 
     fn add_to_wait_set(&self, new_entity: Waitable) {
@@ -155,5 +161,38 @@ impl WorkerChannel for TokioWorkerChannel {
 impl Drop for TokioWorkerChannel {
     fn drop(&mut self) {
         self.pump.seal();
+    }
+}
+
+/// The channel for everything that belongs directly to a node. Every entity gets a pump
+/// of its own, so its callback can wait for something that another one receives.
+struct TokioNodeChannel {
+    /// For everything that is not an entity.
+    base: Arc<PumpShared>,
+}
+
+impl WorkerChannel for TokioNodeChannel {
+    fn add_async_task(&self, f: BoxFuture<'static, ()>) {
+        self.base.executor().spawn(f);
+    }
+
+    fn add_to_wait_set(&self, new_entity: Waitable) {
+        let pump = PumpShared::spawn(self.base.executor(), Box::new(()));
+        pump.add_entity(new_entity);
+        pump.seal();
+    }
+
+    fn send_payload_task(&self, f: PayloadTask) {
+        self.base.send_task(f);
+    }
+
+    fn add_activity_listener(&self, listener: WeakActivityListener) {
+        self.base.add_listener(listener);
+    }
+}
+
+impl Drop for TokioNodeChannel {
+    fn drop(&mut self) {
+        self.base.seal();
     }
 }

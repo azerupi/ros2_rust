@@ -22,7 +22,7 @@ use std::{
     pin::pin,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
-        Arc, Mutex, Weak,
+        Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Waker},
 };
@@ -32,7 +32,7 @@ use tokio::{
         mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender},
         watch, Notify,
     },
-    task::unconstrained,
+    task::{self, unconstrained},
 };
 
 use super::spin::{ExecutorShared, Panic, Phase};
@@ -51,6 +51,9 @@ pub(super) struct PumpShared {
     entities: Mutex<Entities>,
     listeners: Mutex<Vec<WeakActivityListener>>,
 
+    /// The task that runs the pump.
+    task: OnceLock<task::Id>,
+
     /// Wakes a pump that waits for its turn while it holds a message, because it does not
     /// look at its mailbox then.
     finish: Notify,
@@ -65,6 +68,7 @@ impl PumpShared {
             mailbox,
             entities: Mutex::default(),
             listeners: Mutex::default(),
+            task: OnceLock::new(),
             finish: Notify::new(),
         });
 
@@ -75,7 +79,8 @@ impl PumpShared {
             phase: executor.subscribe(),
             is_active: false,
         };
-        executor.handle().spawn(pump.run());
+        let task = executor.handle().spawn(pump.run());
+        let _ = shared.task.set(task.id());
 
         shared
     }
@@ -186,6 +191,11 @@ impl PumpShared {
 
     pub(super) fn send_task(&self, task: PayloadTask) {
         let _ = self.mailbox.send(Message::Task(task));
+        self.kick();
+    }
+
+    fn kick(&self) {
+        self.executor.kick(self.task.get().copied());
     }
 
     pub(super) fn add_listener(&self, listener: WeakActivityListener) {
@@ -574,6 +584,7 @@ impl Source {
 
     fn enqueue(self: &Arc<Self>) {
         let _ = self.pump.mailbox.send(Message::Ready(Arc::clone(self)));
+        self.pump.kick();
     }
 
     /// Give up the credits that a batch used, and queue the source again if it has some
