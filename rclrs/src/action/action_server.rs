@@ -286,7 +286,7 @@ impl<A: Action> ActionServerState<A> {
 
         // The conversion below cannot fail, so check this first.
         duration_to_nanoseconds(options.goal_expiration_timeout)?;
-        let action_server_options = (&options).into();
+        let action_server_options: rcl_action_server_options_t = (&options).into();
 
         // The rcl_action_server borrows this clock by raw pointer for its
         // expired-goals timer (see `rcl_action_server_init` below), so the handle
@@ -318,11 +318,13 @@ impl<A: Action> ActionServerState<A> {
             }
         }
 
+        let expirations = GoalExpirations::new(action_server_options.result_timeout.nanoseconds);
         let handle = Arc::new(ActionServerHandle {
             rcl_action_server: Mutex::new(rcl_action_server),
             node_handle: Arc::clone(&node.handle()),
             clock: clock,
             goals: Default::default(),
+            expirations,
         });
 
         let board = Arc::new(ActionServerGoalBoard::new(dispatch, handle, node));
@@ -601,13 +603,31 @@ impl<A: Action> ActionServerGoalBoard<A> {
         Ok(Execution::Ran)
     }
 
-    fn execute_goal_expired(&self) -> Result<(), RclrsError> {
+    fn execute_goal_expired(&self) -> Result<Execution, RclrsError> {
+        // rcl reads the clock in between. Somebody can turn it back at any time, so take the
+        // earlier time to never cover more than what rcl checked.
+        let before = self.handle.clock.now().nsec;
+        let result = self.expire_goals();
+        let now = before.min(self.handle.clock.now().nsec);
+
+        let goals = self.handle.goals.lock().unwrap();
+        self.handle
+            .expirations
+            .checked(now, |uuid| goals.contains_key(uuid));
+        drop(goals);
+
+        result
+    }
+
+    /// Forget the goals that have expired according to rcl.
+    fn expire_goals(&self) -> Result<Execution, RclrsError> {
         // We assume here that only one goal expires at a time. If not, the only consequence is
         // that we'll call rcl_action_expire_goals() more than necessary.
 
         // SAFETY: No preconditions
         let mut expired_goal = unsafe { rcl_action_get_zero_initialized_goal_info() };
         let mut num_expired = 1;
+        let mut execution = Execution::NoWork;
 
         loop {
             unsafe {
@@ -628,6 +648,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
                 let uuid = GoalUuid(expired_goal.goal_id.uuid);
                 self.live_goals.lock().unwrap().remove(&uuid);
                 self.handle.goals.lock().unwrap().remove(&uuid);
+                execution = Execution::Ran;
             } else {
                 break;
             }
@@ -639,7 +660,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
             .unwrap()
             .retain(|_, weak| weak.upgrade().is_some());
 
-        Ok(())
+        Ok(execution)
     }
 }
 
@@ -687,6 +708,8 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
             ActionServerReady::GOAL_REQUEST => self.board.execute_goal_request(),
             ActionServerReady::CANCEL_REQUEST => self.board.execute_cancel_request(),
             ActionServerReady::RESULT_REQUEST => self.board.execute_result_request(),
+            #[cfg(feature = "tokio-executor")]
+            ActionServerReady::GOAL_EXPIRED => self.board.execute_goal_expired(),
             _ => {
                 // SAFETY: The caller upholds the requirements, which are the same.
                 unsafe { self.execute(ready, payload) }?;
@@ -702,6 +725,30 @@ impl<A: Action> RclPrimitive for ActionServerExecutable<A> {
 
     fn handle(&self) -> RclPrimitiveHandle<'_> {
         RclPrimitiveHandle::ActionServer(self.board.handle.lock())
+    }
+
+    #[cfg(feature = "tokio-executor")]
+    #[allow(private_interfaces)]
+    fn alarm(&self) -> Option<crate::executor::Alarm> {
+        let server = Arc::downgrade(&self.board.handle);
+        let status = move || {
+            let next = server.upgrade().and_then(|server| {
+                let deadline = server.expirations.next()?;
+
+                Some(crate::executor::AlarmStatus {
+                    remaining: deadline.saturating_sub(server.clock.now().nsec),
+                    period: None,
+                })
+            });
+
+            Ok(next)
+        };
+
+        Some(crate::executor::Alarm {
+            status: Arc::new(status),
+            clock: self.board.handle.clock.clone(),
+            handle: Arc::clone(&self.board.handle.expirations.alarm),
+        })
     }
 
     fn register_on_ready(
@@ -767,6 +814,67 @@ pub(crate) struct ActionServerHandle<A: Action> {
     /// Ensure the `impl_*` of the action server goals remain valid until they
     /// have expired or until the rcl_action_server_t gets fini-ed.
     goals: Mutex<HashMap<GoalUuid, Arc<ActionServerGoalHandle<A>>>>,
+    expirations: GoalExpirations,
+}
+
+/// Knows when the goals of an action server expire.
+///
+/// rcl removes a goal once its result has been available for a certain time. It only
+/// checks that when asked to, and it reveals when that will be necessary to nobody but
+/// a wait set. This lets an executor without a wait set know it too.
+struct GoalExpirations {
+    /// Nanoseconds between the end of a goal and its expiration.
+    timeout: i64,
+    /// The earliest times at which the goals that ended can expire.
+    deadlines: Mutex<HashMap<GoalUuid, i64>>,
+    #[cfg(feature = "tokio-executor")]
+    alarm: Arc<crate::executor::AlarmHandle>,
+}
+
+impl GoalExpirations {
+    fn new(timeout: i64) -> Self {
+        Self {
+            timeout,
+            deadlines: Mutex::default(),
+            #[cfg(feature = "tokio-executor")]
+            alarm: Arc::default(),
+        }
+    }
+
+    /// Record that a goal has ended. rcl compares the clock with the time at which it was
+    /// told about the end, so `now` should not be from before that. An earlier deadline only
+    /// means that rcl is asked too early, and then again later.
+    fn goal_ended(&self, uuid: GoalUuid, now: i64) {
+        let deadline = now.saturating_add(self.timeout.max(0));
+        self.deadlines.lock().unwrap().insert(uuid, deadline);
+        self.changed();
+    }
+
+    /// Call this after rcl was asked at the time `now`, whether it succeeded or not. Goals
+    /// that are not known anymore have expired. If rcl kept one although its deadline has
+    /// passed, ask again a bit later. This can be a goal that ended just now.
+    fn checked(&self, now: i64, is_known: impl Fn(&GoalUuid) -> bool) {
+        const DELAY: i64 = 1_000_000_000;
+
+        self.deadlines.lock().unwrap().retain(|uuid, deadline| {
+            if *deadline <= now {
+                *deadline = now.saturating_add(DELAY);
+            }
+
+            is_known(uuid)
+        });
+        self.changed();
+    }
+
+    #[cfg(feature = "tokio-executor")]
+    fn next(&self) -> Option<i64> {
+        self.deadlines.lock().unwrap().values().min().copied()
+    }
+
+    fn changed(&self) {
+        #[cfg(feature = "tokio-executor")]
+        self.alarm.changed();
+    }
 }
 
 // SAFETY: The functions accessing this type, including drop(), shouldn't care about the thread
@@ -775,6 +883,10 @@ unsafe impl Send for rcl_action_server_t {}
 
 impl<A: Action> Drop for ActionServerHandle<A> {
     fn drop(&mut self) {
+        // The timer thread would otherwise keep the clock until the executor is gone.
+        #[cfg(feature = "tokio-executor")]
+        self.expirations.alarm.remove();
+
         // Finalize the rcl action server (mirrors `ActionClientHandle`'s Drop).
         // This runs before the struct's fields are dropped, so `_clock` is still
         // alive — `rcl_action_server_fini` touches the expired-goals timer, which
@@ -909,15 +1021,32 @@ enum TerminalStatus {
 
 #[cfg(test)]
 mod tests {
-    use crate::{test_helpers::isolated_context, *};
+    use crate::{test_helpers::test_on_all_executors, *};
     use ros_env::example_interfaces::action::{Fibonacci, Fibonacci_Goal, Fibonacci_Result};
     use std::time::{Duration, Instant};
 
+    test_on_all_executors!(goals_expire);
+
+    /// rcl can keep a goal although its deadline has passed, for example if it ended right
+    /// after rcl looked. Such a goal is checked again, but not in a busy loop.
+    #[test]
+    fn goals_that_rcl_keeps_are_checked_again() {
+        let expirations = super::GoalExpirations::new(10);
+        let [expired, kept, later] = [1, 2, 3].map(|n| GoalUuid([n; 16]));
+        expirations.goal_ended(expired, 0);
+        expirations.goal_ended(kept, 5);
+        expirations.goal_ended(later, 100);
+
+        expirations.checked(15, |uuid| *uuid != expired);
+        let deadlines = expirations.deadlines.lock().unwrap();
+        assert_eq!(deadlines.get(&expired), None);
+        assert!(deadlines[&kept] > 15);
+        assert_eq!(deadlines[&later], 110);
+    }
+
     /// The server forgets each goal some time after it has ended, also if several end at
     /// different times.
-    #[test]
-    fn goals_expire() {
-        let mut executor = isolated_context().create_basic_executor();
+    fn goals_expire(mut executor: Executor) {
         let node = executor.create_node("goals_expire").unwrap();
         let timeout = Duration::from_millis(100);
         let server = node

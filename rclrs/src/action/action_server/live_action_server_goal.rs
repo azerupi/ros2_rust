@@ -238,12 +238,20 @@ impl<A: Action> LiveActionServerGoal<A> {
         // Publish the state change.
         self.server.publish_status()?;
 
+        // rcl takes the time in between. The clock can be turned back at any moment, so use the
+        // later one.
+        let before = self.server.clock.now().nsec;
+
         // Notify rcl that a goal has terminated and to therefore recalculate the expired goal timer.
         unsafe {
             // SAFETY: The action server is locked and valid. No other preconditions.
             rcl_action_notify_goal_done(&*self.server.lock())
         }
         .ok()?;
+        let now = before.max(self.server.clock.now().nsec);
+        self.server
+            .expirations
+            .goal_ended(*self.handle.goal_id(), now);
 
         Ok(())
     }

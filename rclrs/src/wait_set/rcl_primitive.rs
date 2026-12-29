@@ -266,6 +266,12 @@ impl ActionServerReady {
         ..Self::NONE
     };
 
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) const GOAL_EXPIRED: Self = Self {
+        goal_expired: true,
+        ..Self::NONE
+    };
+
     /// Check whether any primitives in an action server are ready to be processed.
     ///
     /// SAFETY: This calls a function which is not thread-safe. The wait set and

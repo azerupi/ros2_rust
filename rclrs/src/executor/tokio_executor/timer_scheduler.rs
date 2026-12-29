@@ -1,10 +1,11 @@
 //! One thread per executor that tells pumps when a timer is due.
 //!
-//! The middleware has no callback for timers. rcl stays the only source of truth for
-//! them: this thread keeps a deadline for each one, and when that is reached it asks
-//! rcl whether the timer is really due. If so, it signals the pump and moves on to the
-//! next period, without waiting for the callback. A tick that comes while the callback
-//! of the previous one is still queued or running is skipped.
+//! The middleware has no callback for timers, nor for the time at which an action
+//! server forgets a goal. rcl stays the only source of truth for timers: this thread
+//! keeps a deadline for each one, and when that is reached it asks rcl whether the
+//! timer is really due. If so, it signals the pump and moves on to the next period,
+//! without waiting for the callback. A tick that comes while the callback of the
+//! previous one is still queued or running is skipped.
 //!
 //! A change from the outside, like a reset or simulated time, only asks the thread to
 //! have another look. So there is no second copy of the state of a timer that could get
