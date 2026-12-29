@@ -1,9 +1,9 @@
 use super::empty_goal_status_array;
 use crate::{
-    action::GoalUuid, error::ToResult, rcl_bindings::*, ActionGoalReceiver, CancelResponseCode,
-    Clock, DropGuard, GoalStatusCode, Node, NodeHandle, QoSProfile, RclPrimitive,
-    RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone, Waitable,
-    WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    action::GoalUuid, error::ToResult, rcl_bindings::*, ActionGoalReceiver, CallbackSlot,
+    CancelResponseCode, Clock, DropGuard, GoalStatusCode, Node, NodeHandle, QoSProfile,
+    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone,
+    Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use futures::future::BoxFuture;
 use ros_env::action_msgs::srv::CancelGoal_Response;
@@ -14,7 +14,7 @@ use std::{
     collections::HashMap,
     ffi::CString,
     future::Future,
-    sync::{Arc, Mutex, MutexGuard, Weak},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
     time::Duration,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
@@ -214,12 +214,9 @@ impl<A: Action> ActionServerState<A> {
             },
         );
 
-        let mut dispatch = match self.board.dispatch.lock() {
-            Ok(dispatch) => dispatch,
-            Err(poison) => poison.into_inner(),
-        };
+        let mut dispatch = self.board.lock_dispatch();
 
-        *dispatch = GoalDispatch::Callback(callback);
+        *dispatch = GoalDispatch::Callback(Arc::new(CallbackSlot::new(callback)));
     }
 
     /// Change this action server into an action goal receiver, which may be more
@@ -256,7 +253,7 @@ impl<A: Action> ActionServerState<A> {
         Ok(Arc::new(Self::new(
             node,
             options,
-            GoalDispatch::Callback(callback),
+            GoalDispatch::Callback(Arc::new(CallbackSlot::new(callback))),
         )?))
     }
 
@@ -338,10 +335,7 @@ impl<A: Action> ActionServerState<A> {
     }
 
     pub(super) fn set_goal_sender(&self, sender: UnboundedSender<RequestedGoal<A>>) {
-        let mut dispatch = match self.board.dispatch.lock() {
-            Ok(dispatch) => dispatch,
-            Err(poison) => poison.into_inner(),
-        };
+        let mut dispatch = self.board.lock_dispatch();
 
         *dispatch = GoalDispatch::Sender(sender);
     }
@@ -362,10 +356,7 @@ impl<A: Action> ActionServerState<A> {
             },
         );
 
-        let mut dispatch = match self.board.dispatch.lock() {
-            Ok(dispatch) => dispatch,
-            Err(poison) => poison.into_inner(),
-        };
+        let mut dispatch = self.board.lock_dispatch();
 
         // The dispatch sender is blocked by the mutex, so once we finish draining
         // the current values in the receiver, there will never be any more values.
@@ -376,7 +367,7 @@ impl<A: Action> ActionServerState<A> {
             let _ = self.board.node.commands().run(f);
         }
 
-        *dispatch = GoalDispatch::Callback(callback);
+        *dispatch = GoalDispatch::Callback(Arc::new(CallbackSlot::new(callback)));
     }
 }
 
@@ -404,6 +395,12 @@ impl<A: Action> ActionServerGoalBoard<A> {
         &self.node
     }
 
+    fn lock_dispatch(&self) -> MutexGuard<'_, GoalDispatch<A>> {
+        // A panic while this is locked can only come from the callback that drains a receiver,
+        // and that leaves the dispatch intact.
+        self.dispatch.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn execute_goal_request(self: &Arc<Self>) -> Result<(), RclrsError> {
         let Some((request, goal_request_id)) =
             self.handle.take_goal_request().take_failed_as_none()?
@@ -419,18 +416,29 @@ impl<A: Action> ActionServerGoalBoard<A> {
             goal_request_id,
         );
 
-        match &mut *self.dispatch.lock()? {
-            GoalDispatch::Callback(callback) => {
-                let f = callback(requested_goal);
-                let _ = self.node.commands().run(f);
-            }
+        let callback = match &*self.lock_dispatch() {
+            GoalDispatch::Callback(callback) => Arc::clone(callback),
             GoalDispatch::Sender(sender) => {
                 // A send error means the user has dropped their receiver, so
                 // the requested goal will be dropped and then the goal will be
                 // automatically rejected, so we don't need to do anyting with
                 // SendErrors from here.
                 let _ = sender.send(requested_goal);
+
+                return Ok(());
             }
+        };
+
+        // Release the dispatch before this, because the callback can replace itself. The slot is
+        // only empty while the callback runs, and a server handles one request at a time.
+        if let Some(mut callback) = callback.take() {
+            let f = callback(requested_goal);
+            self.node
+                .commands()
+                .async_worker_commands()
+                .run_async(async move {
+                    let _ = f.await;
+                });
         }
 
         Ok(())
@@ -812,8 +820,11 @@ impl<A: Action> ActionServerHandle<A> {
     }
 }
 
+type GoalCallback<A> =
+    Box<dyn FnMut(RequestedGoal<A>) -> BoxFuture<'static, TerminatedGoal> + Send + Sync>;
+
 enum GoalDispatch<A: Action> {
-    Callback(Box<dyn FnMut(RequestedGoal<A>) -> BoxFuture<'static, TerminatedGoal> + Send + Sync>),
+    Callback(Arc<CallbackSlot<GoalCallback<A>>>),
     Sender(UnboundedSender<RequestedGoal<A>>),
 }
 
