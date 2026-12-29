@@ -696,4 +696,26 @@ mod tests {
             self
         }
     }
+
+    #[test]
+    fn expiration_timeouts_that_do_not_fit_are_rejected() {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("long_expiration").unwrap();
+        let create = |timeout: Duration| {
+            node.create_action_server::<Fibonacci, _>(
+                "long_expiration".goal_expiration_timeout(timeout),
+                |_| async { unreachable!("nobody sends a goal") },
+            )
+            .map(|_| ())
+        };
+
+        let wraps_around = Duration::from_nanos(u64::MAX) + Duration::from_secs(60);
+        for timeout in [Duration::MAX, wraps_around] {
+            let error = create(timeout).expect_err("the timeout does not fit");
+            let reason = std::error::Error::source(&error).unwrap().to_string();
+            assert!(reason.contains("too long"), "{reason}");
+        }
+
+        assert_eq!(create(Duration::from_secs(3600)), Ok(()));
+    }
 }

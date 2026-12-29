@@ -1,9 +1,9 @@
 use super::empty_goal_status_array;
 use crate::{
-    action::GoalUuid, error::ToResult, rcl_bindings::*, ActionGoalReceiver, CancelResponseCode,
-    Clock, DropGuard, GoalStatusCode, Node, NodeHandle, QoSProfile, RclPrimitive,
-    RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, TakeFailedAsNone, Waitable,
-    WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    action::GoalUuid, error::ToResult, rcl_bindings::*, time::duration_to_nanoseconds,
+    ActionGoalReceiver, CancelResponseCode, Clock, DropGuard, GoalStatusCode, Node, NodeHandle,
+    QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
+    TakeFailedAsNone, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 use futures::future::BoxFuture;
 use ros_env::action_msgs::srv::CancelGoal_Response;
@@ -156,7 +156,9 @@ impl<'a> From<&'_ ActionServerOptions<'a>> for rcl_action_server_options_t {
             // SAFETY: No preconditions for this function
             allocator: unsafe { rcutils_get_default_allocator() },
             result_timeout: rcl_duration_s {
-                nanoseconds: value.goal_expiration_timeout.as_nanos() as i64,
+                // Creating an action server rejects a timeout that does not fit.
+                nanoseconds: duration_to_nanoseconds(value.goal_expiration_timeout)
+                    .unwrap_or(i64::MAX),
             },
         }
     }
@@ -284,6 +286,8 @@ impl<A: Action> ActionServerState<A> {
                 s: options.action_name.into(),
             })?;
 
+        // The conversion below cannot fail, so check this first.
+        duration_to_nanoseconds(options.goal_expiration_timeout)?;
         let action_server_options = (&options).into();
 
         // The rcl_action_server borrows this clock by raw pointer for its
