@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures::FutureExt;
 use ros_env::test_msgs::{
     msg::{BasicTypes, Empty},
     srv::{self, Empty_Request, Empty_Response},
@@ -428,20 +429,32 @@ fn timers_can_have_no_period() {
     assert!(spin()[0] > 100);
 }
 
-/// A panic comes out of the spin in which it happens. The executor can go on after that.
+/// A panic comes out of the spin in which it happens. Nothing runs with the payload of the
+/// worker after that, and the executor only continues once the worker is gone.
 #[test]
-fn panics_continue_out_of_spin() {
+fn panics_poison_their_worker() {
     let mut executor = isolated_context().create_tokio_executor();
-    let worker = node(&executor, "panics").create_worker(());
+    let node = node(&executor, "panics");
 
     for message in ["first", "second"] {
+        let worker = node.create_worker(());
+        let timer = worker.create_timer_repeating(Duration::from_secs(3600), || {});
         drop(worker.run(move |_| panic!("{message}")));
         assert_eq!(catch_spin(&mut executor).as_deref(), Some(message));
+
+        let task = worker.run(|_| ());
+        let mut spin = || executor.spin(SpinOptions::new().timeout(Duration::from_millis(10)));
+        assert_eq!(spin(), [RclrsError::WorkerPoisoned]);
+        drop(worker);
+        assert_eq!(spin(), [RclrsError::WorkerPoisoned]);
+        drop(timer);
+        assert_ne!(spin(), [RclrsError::WorkerPoisoned]);
+        assert!(task.now_or_never().is_none_or(|result| result.is_err()));
     }
 }
 
-/// The same is true for callbacks of primitives, and for async ones both before and after
-/// they were suspended.
+/// Panics of node callbacks also come out of the spin, and of async ones both before and
+/// after they were suspended. The executor can go on right away, since they have no payload.
 #[test]
 fn panics_of_callbacks_continue_out_of_spin() {
     let mut executor = isolated_context().create_tokio_executor();

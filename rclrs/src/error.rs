@@ -80,6 +80,10 @@ pub enum RclrsError {
     /// However, the implementation of rclrs automatically protects from all of
     /// these errors except memory allocation failure.
     GoalAcceptanceError,
+    /// A callback of a [`Worker`][crate::Worker] panicked in an earlier spin, so its
+    /// payload may be in an inconsistent state. The Tokio executor does not spin again
+    /// until the worker and everything that was created from it is dropped.
+    WorkerPoisoned,
 }
 
 impl RclrsError {
@@ -168,6 +172,13 @@ impl Display for RclrsError {
                     "An error occurred while trying to accept an action server goal",
                 )
             }
+            RclrsError::WorkerPoisoned => {
+                write!(
+                    f,
+                    "A callback of a worker panicked in an earlier spin, so its payload may \
+                    be inconsistent. Drop the worker and its entities to continue",
+                )
+            }
         }
     }
 }
@@ -216,6 +227,7 @@ impl Error for RclrsError {
             RclrsError::PoisonedMutex => None,
             RclrsError::InvalidReadyInformation { .. } => None,
             RclrsError::GoalAcceptanceError => None,
+            RclrsError::WorkerPoisoned => None,
         }
     }
 }
