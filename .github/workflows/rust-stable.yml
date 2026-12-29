@@ -122,6 +122,7 @@ jobs:
         # Run clippy for all features except use_ros_shim (needed for docs.rs)
         if [ "$(basename $path)" = "rclrs" ]; then
           cargo clippy --no-deps --all-targets -F default -- -D warnings
+          cargo clippy --no-deps --all-targets -F default,tokio-executor -- -D warnings
         else
           cargo clippy --no-deps --all-targets --all-features -- -D warnings
         fi
@@ -137,7 +138,8 @@ jobs:
         echo "Running cargo test in $path"
         # Run cargo test for all features except use_ros_shim (needed for docs.rs)
         if [ "$(basename $path)" = "rclrs" ]; then
-          cargo test -F default,serde
+          cargo test --lib -F default,serde
+          cargo test -F default,serde,tokio-executor
         else
           cargo test --all-features
         fi
@@ -151,6 +153,10 @@ jobs:
         for path in $(colcon list | awk '$3 == "(ament_cargo)" && $1 != "examples_rclrs_minimal_pub_sub" && $1 != "examples_rclrs_minimal_client_service" && $1 != "rust_pubsub" { print $2 }'); do
         cd $path
         echo "Running rustdoc check in $path"
-        cargo rustdoc -- -D warnings
+        if [ "$(basename $path)" = "rclrs" ]; then
+          cargo rustdoc -F tokio-executor -- -D warnings
+        else
+          cargo rustdoc -- -D warnings
+        fi
         cd -
         done

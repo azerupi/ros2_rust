@@ -81,7 +81,7 @@ jobs:
                 cd %%B
                 echo Running cargo test in %%B
                 if /I "%%~nxB"=="rclrs" (
-                  cargo test -F default
+                  cargo test --no-run -F default && cargo test -F default,tokio-executor
                 ) else if /I "%%~nxB"=="rosidl_runtime_rs" (
                   cargo test -F default
                 ) else (
