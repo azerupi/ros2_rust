@@ -208,6 +208,18 @@ impl<A: Action> LiveActionServerGoal<A> {
             return Err(feedback);
         }
 
+        // Compare the number, because get_status() would lock the goal handle again.
+        let is_terminal = [
+            GoalStatusCode::Succeeded,
+            GoalStatusCode::Cancelled,
+            GoalStatusCode::Aborted,
+        ]
+        .into_iter()
+        .any(|terminal| state == terminal as rcl_action_goal_state_t);
+        if is_terminal {
+            return Err(feedback);
+        }
+
         // The goal's rcl_handle mutex is locked and will prevent the goal status from
         // being changed until this function is finished.
         //
