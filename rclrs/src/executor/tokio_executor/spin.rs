@@ -92,7 +92,7 @@ impl ExecutorShared {
             work_available: AtomicBool::new(false),
             pass_did_work: AtomicBool::new(false),
             pumps: Mutex::default(),
-            timers: TimerScheduler::default(),
+            timers: TimerScheduler::new(),
             outcome: Mutex::default(),
             failed: AtomicBool::new(false),
         })

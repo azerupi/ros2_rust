@@ -612,6 +612,7 @@ mod tests {
     test_on_all_executors!(
         timers_run_at_their_rate,
         canceled_timers_continue_after_a_reset,
+        timers_follow_simulated_time,
     );
 
     fn timers_run_at_their_rate(mut executor: Executor) {
@@ -663,6 +664,26 @@ mod tests {
         assert_eq!(spin(), 0);
         timer.reset().unwrap();
         assert!(spin() > 0);
+    }
+
+    fn timers_follow_simulated_time(mut executor: Executor) {
+        let node = executor.create_node("simulated_time").unwrap();
+        let (clock, source) = Clock::with_source();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let _timer = node
+            .create_timer_repeating(Duration::from_secs(10).clock(&clock), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+
+        // The time in seconds, and how often the timer runs then. Missed periods only count
+        // once.
+        for (time, expected) in [(0, 0), (9, 0), (10, 1), (55, 1), (59, 0), (60, 1)] {
+            source.set_ros_time_override(time * 1_000_000_000);
+            executor.spin(SpinOptions::new().timeout(Duration::from_millis(20)));
+            assert_eq!(count.swap(0, Ordering::Relaxed), expected, "{time}");
+        }
     }
 
     #[test]
