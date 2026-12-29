@@ -10,7 +10,7 @@ use std::{
     panic::AssertUnwindSafe,
     pin::pin,
     sync::{
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     task::{Context, Poll, Waker},
@@ -53,12 +53,20 @@ pub(super) struct PumpShared {
     /// look at its mailbox then.
     finish: Notify,
 
+    /// Whether this counts as a poisoned worker.
+    counts_as_poisoned: AtomicBool,
+
     pass: Mutex<PassState>,
 }
 
 impl PumpShared {
-    /// Start a pump.
-    pub(super) fn spawn(executor: &Arc<ExecutorShared>, payload: Box<dyn Any + Send>) -> Arc<Self> {
+    /// Start a pump. With `can_be_poisoned`, a panic of a callback is considered to leave
+    /// the payload in an unknown state, and the pump does not run anything afterwards.
+    pub(super) fn spawn(
+        executor: &Arc<ExecutorShared>,
+        payload: Box<dyn Any + Send>,
+        can_be_poisoned: bool,
+    ) -> Arc<Self> {
         static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
 
         let (mailbox, receiver) = unbounded_channel();
@@ -70,6 +78,7 @@ impl PumpShared {
             listeners: Mutex::default(),
             task: OnceLock::new(),
             finish: Notify::new(),
+            counts_as_poisoned: AtomicBool::new(false),
             pass: Mutex::default(),
         });
         executor.add_pump(&shared);
@@ -81,6 +90,8 @@ impl PumpShared {
             phase: executor.subscribe(),
             is_active: false,
             is_in_pass: false,
+            can_be_poisoned,
+            is_poisoned: false,
         };
         let task = executor.handle().spawn(pump.run());
         let _ = shared.task.set(task.id());
@@ -199,8 +210,26 @@ impl PumpShared {
         }
     }
 
+    fn add_poison(&self) {
+        self.executor.add_poisoned_worker();
+        self.counts_as_poisoned.store(true, Ordering::SeqCst);
+
+        // Everything may have been dropped just before that.
+        if self.entities.lock().unwrap().is_finished() {
+            self.remove_poison();
+        }
+    }
+
+    fn remove_poison(&self) {
+        if self.counts_as_poisoned.swap(false, Ordering::SeqCst) {
+            self.executor.remove_poisoned_worker();
+        }
+    }
+
     /// Make the pump check whether it should finish.
     fn wake_to_finish(&self) {
+        // Do not leave this to the pump, which may not run before the next spin.
+        self.remove_poison();
         let _ = self.mailbox.send(Message::Finish);
         self.finish.notify_one();
     }
@@ -295,6 +324,9 @@ struct Pump {
 
     /// Whether this pump was last allowed to run by a pass instead of a full spin.
     is_in_pass: bool,
+
+    can_be_poisoned: bool,
+    is_poisoned: bool,
 }
 
 impl Pump {
@@ -320,6 +352,21 @@ impl Pump {
                 }
             }
             self.leave();
+
+            if self.is_poisoned {
+                return self.wait_as_poisoned().await;
+            }
+        }
+    }
+
+    /// Do nothing but wait for the worker to be dropped.
+    async fn wait_as_poisoned(&mut self) {
+        self.shared.finish_pass(None);
+        while let Some(message) = self.mailbox.recv().await {
+            let is_finished = || self.shared.entities.lock().unwrap().is_finished();
+            if matches!(message, Message::Finish) && is_finished() {
+                return;
+            }
         }
     }
 
@@ -374,7 +421,7 @@ impl Pump {
     fn run_task(&mut self, task: PayloadTask) {
         let payload = &mut *self.payload;
         if let Err(panic) = catch(|| task(payload)) {
-            self.shared.executor.report_panic(panic);
+            self.handle_panic(panic);
         }
 
         self.run_listeners();
@@ -440,7 +487,7 @@ impl Pump {
                     return None;
                 }
                 Err(panic) => {
-                    self.shared.executor.report_panic(panic);
+                    self.handle_panic(panic);
                     batch.record_panic();
                     return None;
                 }
@@ -462,6 +509,7 @@ impl Pump {
 
             let is_over = !batch.may_continue()
                 || batch.taken >= MAX_BATCH
+                || self.is_poisoned
                 || self.phase.has_changed().unwrap_or(true);
 
             if is_over {
@@ -488,15 +536,24 @@ impl Pump {
         };
 
         if let Err(panic) = result {
-            self.shared.executor.report_panic(panic);
+            self.handle_panic(panic);
         }
+    }
+
+    fn handle_panic(&mut self, panic: Panic) {
+        if self.can_be_poisoned && !self.is_poisoned {
+            self.is_poisoned = true;
+            self.shared.add_poison();
+        }
+
+        self.shared.executor.report_panic(panic);
     }
 
     fn run_listeners(&mut self) {
         let listeners = &self.shared.listeners;
         let payload = &mut *self.payload;
         if let Err(panic) = catch(|| run_activity_listeners(listeners, payload)) {
-            self.shared.executor.report_panic(panic);
+            self.handle_panic(panic);
         }
     }
 }
@@ -512,6 +569,7 @@ impl Drop for Pump {
         // In this order, or a new pass could still ask this pump to join.
         self.shared.executor.remove_pump(self.shared.id);
         self.shared.finish_pass(None);
+        self.shared.remove_poison();
         close_and_drain(&mut self.mailbox);
     }
 }

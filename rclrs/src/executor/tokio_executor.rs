@@ -16,7 +16,9 @@
 //! [`ExecutorCommands::run`][crate::ExecutorCommands::run].
 //!
 //! If a callback panics, no other callback starts, and once the running ones are done
-//! the panic continues out of [`Executor::spin`]. An error also ends the spin.
+//! the panic continues out of [`Executor::spin`]. An error also ends the spin. The payload
+//! of a [`Worker`][crate::Worker] may be half updated after a panic, so like with a poisoned
+//! mutex, nobody gets to see it anymore: every spin fails until the worker is dropped.
 
 mod entity;
 mod pump;
@@ -132,13 +134,13 @@ struct TokioExecutorChannel {
 impl ExecutorChannel for TokioExecutorChannel {
     fn create_worker(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
         Arc::new(TokioWorkerChannel {
-            pump: PumpShared::spawn(&self.shared, options.payload),
+            pump: PumpShared::spawn(&self.shared, options.payload, true),
         })
     }
 
     fn create_node_channel(&self, options: ExecutorWorkerOptions) -> Arc<dyn WorkerChannel> {
         Arc::new(TokioNodeChannel {
-            base: PumpShared::spawn(&self.shared, options.payload),
+            base: PumpShared::spawn(&self.shared, options.payload, false),
         })
     }
 
@@ -189,7 +191,7 @@ impl WorkerChannel for TokioNodeChannel {
     }
 
     fn add_to_wait_set(&self, new_entity: Waitable) {
-        let pump = PumpShared::spawn(self.base.executor(), Box::new(()));
+        let pump = PumpShared::spawn(self.base.executor(), Box::new(()), false);
         pump.add_entity(new_entity);
         pump.seal();
     }

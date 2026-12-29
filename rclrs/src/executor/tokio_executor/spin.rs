@@ -69,6 +69,9 @@ pub(super) struct ExecutorShared {
 
     pumps: Mutex<PumpList>,
 
+    /// How many workers have a payload that a panic may have left half updated.
+    poisoned_workers: AtomicUsize,
+
     /// Drives everything that has no callback in the middleware.
     pub(super) timers: TimerScheduler,
 
@@ -92,6 +95,7 @@ impl ExecutorShared {
             work_available: AtomicBool::new(false),
             pass_did_work: AtomicBool::new(false),
             pumps: Mutex::default(),
+            poisoned_workers: AtomicUsize::new(0),
             timers: TimerScheduler::new(),
             outcome: Mutex::default(),
             failed: AtomicBool::new(false),
@@ -101,6 +105,13 @@ impl ExecutorShared {
     /// Run the executor until the conditions say to stop, and wait until no callback
     /// is running anymore.
     pub(super) async fn spin(self: Arc<Self>, conditions: SpinConditions) -> Outcome {
+        if self.poisoned_workers.load(Ordering::Acquire) > 0 {
+            let mut outcome = self.take_outcome();
+            outcome.errors.push(RclrsError::WorkerPoisoned);
+
+            return outcome;
+        }
+
         let only_one_pass = conditions.options.only_next_available_work;
         let no_time = conditions.options.timeout == Some(Duration::ZERO);
         let mut stop = StopConditions::new(conditions);
@@ -314,6 +325,14 @@ impl ExecutorShared {
 
     pub(super) fn remove_pump(&self, id: usize) {
         self.pumps.lock().unwrap().pumps.remove(&id);
+    }
+
+    pub(super) fn add_poisoned_worker(&self) {
+        self.poisoned_workers.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(super) fn remove_poisoned_worker(&self) {
+        self.poisoned_workers.fetch_sub(1, Ordering::AcqRel);
     }
 
     /// Report an error, which ends the spin that is running or the next one.
