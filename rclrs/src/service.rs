@@ -10,7 +10,7 @@ use rosidl_runtime_rs::{Message, Service as ServiceIDL};
 use crate::{
     error::{TakeFailedAsNone, ToResult},
     rcl_bindings::*,
-    CallbackSlot, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle, NodeState,
+    CallbackSlot, Clock, Execution, IntoPrimitiveOptions, MessageCow, Node, NodeHandle, NodeState,
     OnReadyHandle, OnReadyRegistration, QoSProfile, RclPrimitive, RclPrimitiveHandle,
     RclPrimitiveKind, RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker,
     WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
@@ -327,14 +327,40 @@ where
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
-        ready.for_basic()?;
         if self.is_node_callback {
+            ready.for_basic()?;
+
             return self.queue_node_callback();
         }
 
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.try_execute(ready, payload) }?;
+
+        Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        ready.for_basic()?;
+
         match self.callback.take().as_deref_mut() {
             Some(AnyServiceCallback::Worker(callback)) => callback.execute(&self.handle, payload),
-            _ => Ok(()),
+            Some(AnyServiceCallback::Node(callback)) => {
+                let request = self.handle.take_request_with_info::<T>();
+                let Some((msg, info)) = request.take_failed_as_none()? else {
+                    return Ok(Execution::NoWork);
+                };
+
+                Ok(Execution::from_callback(callback.respond(
+                    &self.handle,
+                    msg,
+                    info,
+                )))
+            }
+            None => Ok(Execution::NoWork),
         }
     }
 

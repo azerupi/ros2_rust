@@ -14,9 +14,9 @@ use crate::{
     log_error,
     qos::QoSProfile,
     rcl_bindings::*,
-    CallbackSlot, IntoPrimitiveOptions, Node, NodeHandle, OnReadyHandle, OnReadyRegistration,
-    RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind, Waitable,
-    WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
+    CallbackSlot, Execution, IntoPrimitiveOptions, Node, NodeHandle, OnReadyHandle,
+    OnReadyRegistration, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError, ReadyKind,
+    Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 mod any_subscription_callback;
@@ -321,16 +321,38 @@ where
         ready: ReadyKind,
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
-        ready.for_basic()?;
         if self.is_node_callback {
+            ready.for_basic()?;
+
             return self.queue_node_callback();
         }
+
+        // SAFETY: The caller upholds the requirements, which are the same.
+        unsafe { self.try_execute(ready, payload) }?;
+
+        Ok(())
+    }
+
+    unsafe fn try_execute(
+        &mut self,
+        ready: ReadyKind,
+        payload: &mut dyn Any,
+    ) -> Result<Execution, RclrsError> {
+        ready.for_basic()?;
 
         match self.callback.take().as_deref_mut() {
             Some(AnySubscriptionCallback::Worker(callback)) => {
                 callback.execute(&self.handle, payload)
             }
-            _ => Ok(()),
+            Some(AnySubscriptionCallback::Node(callback)) => {
+                let taken = TakenMessage::take(&self.handle, callback.takes_loan());
+                let Some((message, info)) = taken.take_failed_as_none()? else {
+                    return Ok(Execution::NoWork);
+                };
+
+                Ok(Execution::from_callback(callback.run(message, info)))
+            }
+            None => Ok(Execution::NoWork),
         }
     }
 
