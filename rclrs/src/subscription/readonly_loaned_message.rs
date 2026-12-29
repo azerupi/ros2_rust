@@ -17,7 +17,20 @@ where
     T: Message,
 {
     pub(super) msg_ptr: *const T::RmwMsg,
-    pub(super) handle: Arc<SubscriptionHandle>,
+    /// `None` if the message was not loaned after all, then `msg_ptr` is from a [`Box`].
+    pub(super) handle: Option<Arc<SubscriptionHandle>>,
+}
+
+impl<T: Message> ReadOnlyLoanedMessage<T> {
+    /// Wrap a message that was already taken without a loan.
+    pub(super) fn from_owned(message: T) -> Self {
+        let message = T::into_rmw_message(std::borrow::Cow::Owned(message)).into_owned();
+
+        Self {
+            msg_ptr: Box::into_raw(Box::new(message)),
+            handle: None,
+        }
+    }
 }
 
 impl<T> Deref for ReadOnlyLoanedMessage<T>
@@ -35,13 +48,17 @@ where
     T: Message,
 {
     fn drop(&mut self) {
+        let Some(handle) = &self.handle else {
+            // SAFETY: Without a handle the pointer is from `Box::into_raw`, and nothing uses
+            // it after this.
+            drop(unsafe { Box::from_raw(self.msg_ptr.cast_mut()) });
+            return;
+        };
+
         unsafe {
-            rcl_return_loaned_message_from_subscription(
-                &*self.handle.lock(),
-                self.msg_ptr as *mut _,
-            )
-            .ok()
-            .unwrap();
+            rcl_return_loaned_message_from_subscription(&*handle.lock(), self.msg_ptr as *mut _)
+                .ok()
+                .unwrap();
         }
     }
 }

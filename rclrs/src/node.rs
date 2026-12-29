@@ -740,15 +740,12 @@ impl NodeState {
     ///
     /// # Behavior
     ///
-    /// Even though this takes in a blocking (non-async) function, the callback
-    /// may run in parallel with other callbacks. This callback may even run
-    /// multiple times simultaneously with different incoming messages. This
-    /// parallelism will depend on the executor that is being used.
+    /// Messages are handled one at a time, in the order in which they are taken from
+    /// the middleware. Whether the callback can run in parallel with the callbacks of
+    /// other primitives of this node depends on the executor.
     ///
-    /// Any internal state that needs to be mutated will need to be wrapped in
-    /// [`Mutex`] to ensure it is synchronized across multiple simultaneous runs
-    /// of the callback. To share internal state outside of the callback you will
-    /// need to wrap it in [`Arc`] or `Arc<Mutex<S>>`. In cases where you need to
+    /// To share internal state outside of the callback you will need to wrap it
+    /// in [`Arc`] or `Arc<Mutex<S>>`. In cases where you need to
     /// manage a changing state for the subscription, consider using
     /// [`WorkerState::create_subscription`] instead of this one.
     ///
@@ -797,37 +794,29 @@ impl NodeState {
     /// # Subscription Callbacks
     ///
     /// Subscription callbacks support six signatures:
-    /// - [`Fn`] ( `Message` )
-    /// - [`Fn`] ( `Message`, [`MessageInfo`][1] )
-    /// - [`Fn`] ( [`Box`]<`Message`> )
-    /// - [`Fn`] ( [`Box`]<`Message`>, [`MessageInfo`][1] )
-    /// - [`Fn`] ( [`ReadOnlyLoanedMessage`][2]<`Message`> )
-    /// - [`Fn`] ( [`ReadOnlyLoanedMessage`][2]<`Message`>, [`MessageInfo`][1] )
+    /// - [`FnMut`] ( `Message` )
+    /// - [`FnMut`] ( `Message`, [`MessageInfo`][1] )
+    /// - [`FnMut`] ( [`Box`]<`Message`> )
+    /// - [`FnMut`] ( [`Box`]<`Message`>, [`MessageInfo`][1] )
+    /// - [`FnMut`] ( [`ReadOnlyLoanedMessage`][2]<`Message`> )
+    /// - [`FnMut`] ( [`ReadOnlyLoanedMessage`][2]<`Message`>, [`MessageInfo`][1] )
     ///
     /// [1]: crate::MessageInfo
     /// [2]: crate::ReadOnlyLoanedMessage
     ///
-    /// All function signatures use [`Fn`] since the callback may be run
-    /// multiple times simultaneously across different threads depending on the
-    /// executor runtime that is being used. Because of this, any internal state
-    /// captured into the callback that needs to be mutated will need to be
-    /// wrapped in [`Mutex`] to ensure it is synchronized across multiple
-    /// simultaneous runs of the callback. For example:
+    /// The callback can change the state that it captures. For example:
     ///
     /// ```
     /// # use rclrs::*;
     /// # use ros_env::example_interfaces;
     /// # let executor = Context::default().create_basic_executor();
     /// # let node = executor.create_node("my_node").unwrap();
-    /// use std::sync::Mutex;
-    ///
-    /// let num_messages = Mutex::new(0usize);
+    /// let mut num_messages = 0usize;
     /// let subscription = node.create_subscription(
     ///     "topic",
     ///     move |msg: example_interfaces::msg::String| {
-    ///         let mut num = num_messages.lock().unwrap();
-    ///         *num += 1;
-    ///         println!("#{} | I heard: '{}'", *num, msg.data);
+    ///         num_messages += 1;
+    ///         println!("#{num_messages} | I heard: '{}'", msg.data);
     ///     },
     /// )?;
     /// # Ok::<(), RclrsError>(())
@@ -1138,9 +1127,9 @@ impl NodeState {
     ///
     /// # Behavior
     ///
-    /// While the callback of this timer is running, no other callbacks associated
-    /// with this node will be able to run. This is in contrast to callbacks given
-    /// to [`Self::create_subscription`] which can run multiple times in parallel.
+    /// The callback of this timer never runs in parallel with itself. Whether other
+    /// callbacks associated with this node can run at the same time depends on the
+    /// executor.
     ///
     /// Since the callback of this timer may block other callbacks from being able
     /// to run, it is strongly recommended to ensure that the callback returns
@@ -1148,9 +1137,6 @@ impl NodeState {
     /// can consider using [`std::thread::spawn`], or for async behaviors you can
     /// capture an [`ExecutorCommands`] in your callback and use [`ExecutorCommands::run`]
     /// to issue a task for the executor to run in its async task pool.
-    ///
-    /// Since these callbacks are blocking, you may use [`FnMut`] here instead of
-    /// being limited to [`Fn`].
     ///
     /// # Timer Options
     ///
@@ -1263,9 +1249,9 @@ impl NodeState {
     ///
     /// # Behavior
     ///
-    /// While the callback of this timer is running, no other callbacks associated
-    /// with this node will be able to run. This is in contrast to callbacks given
-    /// to [`Self::create_subscription`] which can run multiple times in parallel.
+    /// The callback of this timer never runs in parallel with itself. Whether other
+    /// callbacks associated with this node can run at the same time depends on the
+    /// executor.
     ///
     /// Since the callback of this timer may block other callbacks from being able
     /// to run, it is strongly recommended to ensure that the callback returns

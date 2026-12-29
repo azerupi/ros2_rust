@@ -1,11 +1,7 @@
 use rosidl_runtime_rs::Message;
 
-use crate::{
-    subscription::SubscriptionHandle, NodeSubscriptionCallback, RclrsError, WorkerCommands,
-    WorkerSubscriptionCallback,
-};
-
-use std::{any::Any, sync::Arc};
+use super::MessageForm;
+use crate::{NodeSubscriptionCallback, WorkerSubscriptionCallback};
 
 /// An enum capturing the various possible function signatures for subscription callbacks.
 ///
@@ -23,15 +19,12 @@ pub enum AnySubscriptionCallback<T: Message, Payload> {
 }
 
 impl<T: Message, Payload: 'static> AnySubscriptionCallback<T, Payload> {
-    pub(super) fn execute(
-        &mut self,
-        handle: &Arc<SubscriptionHandle>,
-        payload: &mut dyn Any,
-        commands: &WorkerCommands,
-    ) -> Result<(), RclrsError> {
+    /// Whether the callback wants a message that is loaned from the middleware.
+    pub(super) fn message_form(&self) -> MessageForm {
         match self {
-            Self::Node(node) => node.execute(handle, commands),
-            Self::Worker(worker) => worker.execute(handle, payload),
+            Self::Node(callback) => callback.message_form(),
+            // These take their messages themselves.
+            Self::Worker(_) => MessageForm::Owned,
         }
     }
 }

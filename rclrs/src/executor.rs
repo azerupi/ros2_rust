@@ -332,7 +332,8 @@ pub trait WorkerChannel: Send + Sync {
     ///
     /// An executor that calls [`RclPrimitive::execute`][crate::RclPrimitive::execute] has to
     /// poll tasks for the first time in the order in which they were added. Otherwise the
-    /// callbacks of a node may handle requests in a different order than they arrived.
+    /// callbacks of a node may handle requests and messages in a different order than they
+    /// arrived.
     fn add_async_task(&self, f: BoxFuture<'static, ()>);
 
     /// Add new entities to the waitset of the executor.
