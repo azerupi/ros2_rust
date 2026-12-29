@@ -545,7 +545,11 @@ mod tests {
     use crate::{test_helpers::*, Executor};
     use ros_env::test_msgs::msg;
 
-    test_on_all_executors!(node_callbacks_are_stateful_and_can_wait_for_their_node);
+    test_on_all_executors!(
+        node_callbacks_are_stateful_and_can_wait_for_their_node,
+        test_node_subscription_raii,
+        test_delayed_subscription,
+    );
 
     #[test]
     fn traits() {
@@ -615,12 +619,9 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn test_node_subscription_raii() {
+    fn test_node_subscription_raii(mut executor: Executor) {
         use crate::*;
         use std::sync::atomic::{AtomicBool, Ordering};
-
-        let mut executor = Context::default().create_basic_executor();
 
         let triggered = Arc::new(AtomicBool::new(false));
         let inner_triggered = Arc::clone(&triggered);
@@ -652,8 +653,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_delayed_subscription() {
+    fn test_delayed_subscription(mut executor: Executor) {
         use crate::*;
         use futures::{
             channel::{mpsc, oneshot},
@@ -662,7 +662,6 @@ mod tests {
         use ros_env::example_interfaces::msg::Empty;
         use std::sync::atomic::{AtomicBool, Ordering};
 
-        let mut executor = Context::default().create_basic_executor();
         let node = executor
             .create_node(
                 format!("test_delayed_subscription_{}", line!())
