@@ -8,9 +8,9 @@ use std::{
 use rosidl_runtime_rs::{Message, Service as ServiceIDL};
 
 use crate::{
-    error::ToResult, rcl_bindings::*, Clock, IntoPrimitiveOptions, MessageCow, Node, NodeHandle,
-    NodeState, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclrsError,
-    ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
+    error::ToResult, rcl_bindings::*, CallbackSlot, Clock, IntoPrimitiveOptions, MessageCow, Node,
+    NodeHandle, NodeState, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind,
+    RclrsError, ReadyKind, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
     ENTITY_LIFECYCLE_MUTEX,
 };
 
@@ -78,7 +78,7 @@ where
     /// This handle is used to access the data that rcl holds for this service.
     handle: Arc<ServiceHandle>,
     /// This is the callback that will be executed each time a request arrives.
-    callback: Arc<Mutex<AnyServiceCallback<T, Scope::Payload>>>,
+    callback: Arc<CallbackSlot<AnyServiceCallback<T, Scope::Payload>>>,
     /// Holding onto this keeps the waiter for this service alive in the wait
     /// set of the executor.
     #[allow(unused)]
@@ -106,7 +106,7 @@ where
         commands: &Arc<WorkerCommands>,
     ) -> Result<Arc<Self>, RclrsError> {
         let ServiceOptions { name, qos } = options.into();
-        let callback = Arc::new(Mutex::new(callback));
+        let callback = Arc::new(CallbackSlot::new(callback));
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_service = unsafe { rcl_get_zero_initialized_service() };
         let type_support = <T as rosidl_runtime_rs::Service>::get_type_support()
@@ -215,7 +215,7 @@ impl<T: ServiceIDL> ServiceState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_callback<Args>(&self, callback: impl IntoNodeServiceCallback<T, Args>) {
         let callback = callback.into_node_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 
     /// Set the callback of this service, replacing the callback that was
@@ -227,7 +227,7 @@ impl<T: ServiceIDL> ServiceState<T, Node> {
     /// If the `Scope` is [`Worker<Payload>`] then use [`Self::set_worker_callback`] instead.
     pub fn set_async_callback<Args>(&self, callback: impl IntoAsyncServiceCallback<T, Args>) {
         let callback = callback.into_async_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 }
 
@@ -243,7 +243,7 @@ impl<T: ServiceIDL, Payload: 'static + Send + Sync> ServiceState<T, Worker<Paylo
         callback: impl IntoWorkerServiceCallback<T, Payload, Args>,
     ) {
         let callback = callback.into_worker_service_callback();
-        *self.callback.lock().unwrap() = callback;
+        self.callback.set(callback);
     }
 }
 
@@ -279,7 +279,7 @@ impl<'a, T: IntoPrimitiveOptions<'a>> From<T> for ServiceOptions<'a> {
 
 struct ServiceExecutable<T: ServiceIDL, Scope: WorkScope> {
     handle: Arc<ServiceHandle>,
-    callback: Arc<Mutex<AnyServiceCallback<T, Scope::Payload>>>,
+    callback: Arc<CallbackSlot<AnyServiceCallback<T, Scope::Payload>>>,
     commands: Arc<WorkerCommands>,
 }
 
@@ -294,10 +294,11 @@ where
         payload: &mut dyn Any,
     ) -> Result<(), RclrsError> {
         ready.for_basic()?;
-        self.callback
-            .lock()
-            .unwrap()
-            .execute(&self.handle, payload, &self.commands)
+        let Some(mut callback) = self.callback.take() else {
+            return Ok(());
+        };
+
+        callback.execute(&self.handle, payload, &self.commands)
     }
 
     fn kind(&self) -> crate::RclPrimitiveKind {

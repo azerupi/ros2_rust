@@ -180,6 +180,7 @@
 
 mod action;
 mod arguments;
+mod callback_slot;
 mod client;
 mod clock;
 mod context;
@@ -207,6 +208,7 @@ mod rcl_bindings;
 
 pub use action::*;
 pub use arguments::*;
+use callback_slot::CallbackSlot;
 pub use client::*;
 pub use clock::*;
 pub use context::*;
