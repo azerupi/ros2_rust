@@ -825,3 +825,56 @@ enum TerminalStatus {
     Cancelled = 5,
     Aborted = 6,
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::{test_helpers::isolated_context, *};
+    use ros_env::example_interfaces::action::{Fibonacci, Fibonacci_Goal, Fibonacci_Result};
+    use std::time::{Duration, Instant};
+
+    /// The server forgets each goal some time after it has ended, also if several end at
+    /// different times.
+    #[test]
+    fn goals_expire() {
+        let mut executor = isolated_context().create_basic_executor();
+        let node = executor.create_node("goals_expire").unwrap();
+        let timeout = Duration::from_millis(100);
+        let server = node
+            .create_action_server(
+                "goals_expire".goal_expiration_timeout(timeout),
+                |goal: RequestedGoal<Fibonacci>| async move {
+                    let BeginAcceptedGoal::Execute(goal) = goal.accept().begin() else {
+                        unreachable!("nobody cancels the goal");
+                    };
+
+                    goal.succeeded_with(Fibonacci_Result::default())
+                },
+            )
+            .unwrap();
+        let client = node
+            .create_action_client::<Fibonacci>("goals_expire")
+            .unwrap();
+        let goals = || server.board.handle.goals.lock().unwrap().len();
+
+        for _ in 0..3 {
+            let start = Instant::now();
+            let goal = client.request_goal(Fibonacci_Goal { order: 1 });
+            let done = executor.commands().run(async move {
+                goal.await.unwrap().result.await;
+            });
+            let options = SpinOptions::new().timeout(Duration::from_secs(10));
+            assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
+
+            if start.elapsed() < timeout {
+                assert!(goals() > 0, "the goal expired too early");
+            }
+            executor.spin(SpinOptions::new().timeout(Duration::from_millis(30)));
+        }
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while goals() > 0 {
+            assert!(Instant::now() < deadline, "{} goals never expired", goals());
+            executor.spin(SpinOptions::new().timeout(Duration::from_millis(20)));
+        }
+    }
+}

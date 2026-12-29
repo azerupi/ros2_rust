@@ -554,14 +554,14 @@ unsafe impl Send for rcl_timer_t {}
 #[cfg(test)]
 mod tests {
     use super::TimerExecutable;
-    use crate::*;
+    use crate::{test_helpers::isolated_context, *};
     use std::{
         sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         },
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
 
     #[test]
@@ -570,6 +570,83 @@ mod tests {
 
         assert_send::<TimerState<Node>>();
         assert_sync::<TimerState<Node>>();
+    }
+
+    #[test]
+    fn timers_run_at_their_rate() {
+        let mut executor = isolated_context().create_basic_executor();
+        let node = executor.create_node("timer_rates").unwrap();
+        let counts: [Arc<AtomicUsize>; 4] = Default::default();
+        let start = Instant::now();
+        let count = |i: usize| {
+            let count = Arc::clone(&counts[i]);
+            move || {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        };
+        let _timers = [
+            node.create_timer_repeating(Duration::from_millis(2).steady_time(), count(0)),
+            node.create_timer_repeating(Duration::from_millis(10).system_time(), count(1)),
+            node.create_timer_repeating(Duration::from_secs(3600), count(2)),
+            node.create_timer_oneshot(Duration::from_millis(10), count(3)),
+        ]
+        .map(Result::unwrap);
+
+        executor.spin(SpinOptions::new().timeout(Duration::from_millis(300)));
+
+        let limit = |period: usize| start.elapsed().as_millis() as usize / period + 1;
+        let [fast, slow, very_slow, once] = counts.map(|count| count.load(Ordering::Relaxed));
+        assert!((50..=limit(2)).contains(&fast), "{fast}");
+        assert!((10..=limit(10)).contains(&slow), "{slow}");
+        assert_eq!(very_slow, 0);
+        assert_eq!(once, 1);
+    }
+
+    #[test]
+    fn canceled_timers_continue_after_a_reset() {
+        let mut executor = isolated_context().create_basic_executor();
+        let node = executor.create_node("timer_reset").unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let timer = node
+            .create_timer_repeating(Duration::from_millis(5), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        let mut spin = || {
+            count.store(0, Ordering::Relaxed);
+            executor.spin(SpinOptions::new().timeout(Duration::from_millis(50)));
+
+            count.load(Ordering::Relaxed)
+        };
+
+        assert!(spin() > 0);
+        timer.cancel().unwrap();
+        assert_eq!(spin(), 0);
+        timer.reset().unwrap();
+        assert!(spin() > 0);
+    }
+
+    #[test]
+    fn timers_follow_simulated_time() {
+        let mut executor = isolated_context().create_basic_executor();
+        let node = executor.create_node("simulated_time").unwrap();
+        let (clock, source) = Clock::with_source();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let _timer = node
+            .create_timer_repeating(Duration::from_secs(10).clock(&clock), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+
+        // The time in seconds, and how often the timer runs then. Missed periods only count
+        // once.
+        for (time, expected) in [(0, 0), (9, 0), (10, 1), (55, 1), (59, 0), (60, 1)] {
+            source.set_ros_time_override(time * 1_000_000_000);
+            executor.spin(SpinOptions::new().timeout(Duration::from_millis(20)));
+            assert_eq!(count.swap(0, Ordering::Relaxed), expected, "{time}");
+        }
     }
 
     #[test]
