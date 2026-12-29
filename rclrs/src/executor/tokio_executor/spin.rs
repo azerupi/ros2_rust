@@ -220,6 +220,7 @@ impl ExecutorShared {
     /// Whether the spin should stop now.
     fn check(&self, stop: &StopConditions, deadline: Option<Instant>) -> Option<StopReason> {
         if stop.promise_resolved
+            || *self.phase.borrow() == Phase::Shutdown
             || stop.halt_spinning.load(Ordering::Acquire)
             || self.failed.load(Ordering::Acquire)
             || !stop.context.ok()
@@ -277,9 +278,31 @@ impl ExecutorShared {
         }
     }
 
+    /// Change the phase. A shutdown is final.
     fn set_phase(&self, new: Phase) {
-        self.phase
-            .send_if_modified(|phase| std::mem::replace(phase, new) != new);
+        self.phase.send_if_modified(|phase| {
+            let change = *phase != Phase::Shutdown && *phase != new;
+            if change {
+                *phase = new;
+            }
+
+            change
+        });
+    }
+
+    /// Make every pump finish, also the ones that are created from now on.
+    pub(super) fn shutdown(&self) {
+        let pumps: Vec<_> = {
+            let pumps = self.pumps.lock().unwrap();
+            self.set_phase(Phase::Shutdown);
+            pumps.pumps.values().filter_map(Weak::upgrade).collect()
+        };
+
+        for pump in pumps {
+            pump.wake_to_finish();
+        }
+
+        self.wake();
     }
 
     /// Wake the controller so that it checks its conditions.
@@ -317,10 +340,12 @@ impl ExecutorShared {
         self.pass_did_work.store(true, Ordering::Release);
     }
 
-    /// Start tracking a pump.
-    pub(super) fn add_pump(&self, pump: &Arc<PumpShared>) {
+    /// Start tracking a pump. Returns `false` if the executor is shut down.
+    pub(super) fn add_pump(&self, pump: &Arc<PumpShared>) -> bool {
         let mut pumps = self.pumps.lock().unwrap();
         pumps.pumps.insert(pump.id(), Arc::downgrade(pump));
+
+        *self.phase.borrow() != Phase::Shutdown
     }
 
     pub(super) fn remove_pump(&self, id: usize) {
@@ -405,11 +430,27 @@ impl ExecutorShared {
             }
 
             drop(active);
-            if let Err(panic) = future.await {
+            if let Err(panic) = shared.finish_callback(future).await {
                 shared.report_panic(panic);
             }
         });
         self.kick(None);
+    }
+
+    /// Wait for the rest of an async callback, but not longer than the executor exists. The
+    /// runtime may outlive the executor, and a callback that waits for something from the
+    /// executor would then stay there forever.
+    pub(super) async fn finish_callback(&self, future: CallbackFuture) -> Result<(), Panic> {
+        let mut phase = self.subscribe();
+        let shutdown = async {
+            // The result locks the phase, so drop it before the future of the callback.
+            let _ = phase.wait_for(|phase| *phase == Phase::Shutdown).await;
+        };
+
+        tokio::select! {
+            result = future => result,
+            _ = shutdown => Ok(()),
+        }
     }
 
     /// Run a future that does not belong to a callback and may run at any time.
@@ -451,6 +492,8 @@ pub(super) enum Phase {
     Running,
     /// Pumps that hold the ticket of this pass may run until they reach its marker.
     Pass(u64),
+    /// The executor is gone. This never changes again.
+    Shutdown,
 }
 
 /// All pumps of an executor.

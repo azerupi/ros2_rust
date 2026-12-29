@@ -85,6 +85,10 @@ pub enum RclrsError {
     /// payload may be in an inconsistent state. The Tokio executor does not spin again
     /// until the worker and everything that was created from it is dropped.
     WorkerPoisoned,
+    /// [`Executor::spin`][crate::Executor::spin] was called from async code, where Tokio
+    /// does not allow blocking. Use [`Executor::spin_async`][crate::Executor::spin_async]
+    /// there, or call `spin` inside `tokio::task::spawn_blocking`.
+    BlockingSpinInAsyncContext,
 }
 
 impl RclrsError {
@@ -180,6 +184,13 @@ impl Display for RclrsError {
                     be inconsistent. Drop the worker and its entities to continue",
                 )
             }
+            RclrsError::BlockingSpinInAsyncContext => {
+                write!(
+                    f,
+                    "Executor::spin blocks its thread and cannot be called from async \
+                    code. Use Executor::spin_async or tokio::task::spawn_blocking instead",
+                )
+            }
         }
     }
 }
@@ -229,6 +240,7 @@ impl Error for RclrsError {
             RclrsError::InvalidReadyInformation { .. } => None,
             RclrsError::GoalAcceptanceError => None,
             RclrsError::WorkerPoisoned => None,
+            RclrsError::BlockingSpinInAsyncContext => None,
         }
     }
 }

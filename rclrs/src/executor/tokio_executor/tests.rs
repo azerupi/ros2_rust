@@ -17,6 +17,7 @@ use ros_env::test_msgs::{
     msg::{BasicTypes, Empty},
     srv::{self, Empty_Request, Empty_Response},
 };
+use tokio::runtime::Handle;
 
 use super::{pump::close_and_drain, TokioExecutorRuntime};
 use crate::{test_helpers::isolated_context, *};
@@ -279,24 +280,134 @@ fn closed_mailboxes_are_empty() {
     }
 }
 
-/// The future of `spin_async` does not have to run on Tokio. Dropping it early stops the
-/// executor, also inside of another runtime.
+/// The future of `spin_async` does not have to run on Tokio.
 #[test]
-fn spin_async_works_everywhere() {
+fn spin_async_works_outside_of_tokio() {
     let executor = isolated_context().create_tokio_executor();
     let worker = node(&executor, "spin_async").create_worker(());
 
     let options = SpinOptions::new().timeout(LIMIT);
     let spin = executor.spin_async(options.until_promise_resolved(worker.run(|_| ())));
-    let (executor, errors) = futures::executor::block_on(spin);
+    let (_, errors) = futures::executor::block_on(spin);
     assert_eq!(errors, []);
+}
 
+/// Dropping the future of `spin_async` drops the executor. Nothing of it stays behind on a
+/// runtime that it shares, although there still are entities.
+#[test]
+fn dropping_spin_async_stops_the_executor() {
+    let current_thread = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let multi_thread = tokio::runtime::Runtime::new().unwrap();
+
+    for (runtime, is_shared) in [
+        (&current_thread, true),
+        (&multi_thread, true),
+        (&multi_thread, false),
+    ] {
+        runtime.block_on(async {
+            let context = isolated_context();
+            let executor = if is_shared {
+                context.create_tokio_executor_with_handle(Handle::current())
+            } else {
+                context.create_tokio_executor()
+            };
+            let node = node(&executor, "spin_async_dropped");
+            let worker = node.create_worker(());
+            let count = Arc::new(AtomicUsize::new(0));
+            let count_cb = Arc::clone(&count);
+            let _timer = worker.create_timer_repeating(Duration::from_millis(1), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            });
+
+            // Async callbacks that never finish do not stay behind either.
+            let started = Arc::new(AtomicUsize::new(0));
+            let started_cb = Arc::clone(&started);
+            let _subscription = node.create_async_subscription("never_ends", move |_: Empty| {
+                started_cb.fetch_add(1, Ordering::Relaxed);
+                std::future::pending()
+            });
+            let started_cb = Arc::clone(&started);
+            let _service = node.create_async_service::<srv::Empty, _>(
+                "never_ends",
+                move |_: Empty_Request| {
+                    started_cb.fetch_add(1, Ordering::Relaxed);
+                    std::future::pending::<Empty_Response>()
+                },
+            );
+            let publisher = node.create_publisher("never_ends").unwrap();
+            let client = node.create_client::<srv::Empty>("never_ends").unwrap();
+            while publisher.get_subscription_count().unwrap() == 0
+                || !client.service_is_ready().unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            publisher.publish(Empty::default()).unwrap();
+            let _response: Promise<Empty_Response> = client.call(Empty_Request::default()).unwrap();
+
+            let spin = executor.spin_async(SpinOptions::new());
+            let result = tokio::time::timeout(Duration::from_millis(50), spin).await;
+            assert!(result.is_err());
+            assert!(count.load(Ordering::Relaxed) > 0);
+            assert_eq!(started.load(Ordering::Relaxed), 2);
+
+            // The node has a task that watches the graph, which ends together with the node.
+            let deadline = Instant::now() + LIMIT;
+            while Handle::current().metrics().num_alive_tasks() > 1 {
+                assert!(Instant::now() < deadline, "there still are tasks");
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(worker.run(|_| ()).await.is_err());
+        });
+    }
+}
+
+/// The blocking spin works wherever Tokio allows it, and returns an error elsewhere.
+#[test]
+fn blocking_spin_in_a_runtime() {
     let runtime = tokio::runtime::Runtime::new().unwrap();
+    let handle = runtime.handle();
+    let spin = |mut executor: Executor| {
+        let done = executor.commands().run(async {});
+
+        executor.spin(
+            SpinOptions::new()
+                .until_promise_resolved(done)
+                .timeout(LIMIT),
+        )
+    };
+    let shared = || isolated_context().create_tokio_executor_with_handle(handle.clone());
+
+    assert_eq!(spin(shared()), []);
+    let _guard = runtime.enter();
+    assert_eq!(spin(shared()), []);
+    assert_eq!(spin(executor_with_threads(1)), []);
     runtime.block_on(async {
-        let spin = executor.spin_async(SpinOptions::new());
-        let result = tokio::time::timeout(Duration::from_millis(1), spin).await;
-        assert!(result.is_err());
-        assert!(worker.run(|_| ()).await.is_err());
+        let executor = shared();
+        let errors = tokio::task::spawn_blocking(move || spin(executor)).await;
+        assert_eq!(errors.unwrap(), []);
+
+        assert_eq!(spin(shared()), [RclrsError::BlockingSpinInAsyncContext]);
+    });
+}
+
+/// The blocking spin warns about a runtime that nobody runs, because it would wait forever.
+#[test]
+fn runtime_that_nobody_runs_is_noticed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let executor = TokioExecutorRuntime::with_handle(runtime.handle().clone());
+
+    assert!(!executor.is_driven(Duration::from_millis(20)));
+    thread::scope(|scope| {
+        let (stop, stopped) = futures::channel::oneshot::channel::<()>();
+        let runtime = &runtime;
+        scope.spawn(move || runtime.block_on(stopped));
+        assert!(executor.is_driven(LIMIT));
+        drop(stop);
     });
 }
 

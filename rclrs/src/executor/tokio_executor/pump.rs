@@ -84,7 +84,9 @@ impl PumpShared {
             counts_as_poisoned: AtomicBool::new(false),
             pass: Mutex::default(),
         });
-        executor.add_pump(&shared);
+        if !executor.add_pump(&shared) {
+            shared.wake_to_finish();
+        }
 
         let pump = Pump {
             shared: Arc::clone(&shared),
@@ -231,7 +233,7 @@ impl PumpShared {
     }
 
     /// Make the pump check whether it should finish.
-    fn wake_to_finish(&self) {
+    pub(super) fn wake_to_finish(&self) {
         // Do not leave this to the pump, which may not run before the next spin.
         self.remove_poison();
         let _ = self.mailbox.send(Message::Finish);
@@ -360,7 +362,7 @@ impl Pump {
                 }
                 Message::PassEnd(id) => self.shared.finish_pass(Some(id)),
                 Message::Finish => {
-                    if self.shared.entities.lock().unwrap().is_finished() {
+                    if self.should_finish() {
                         return;
                     }
                 }
@@ -387,15 +389,19 @@ impl Pump {
     async fn wait_as_poisoned(&mut self) {
         self.shared.finish_pass(None);
         while let Some(message) = self.mailbox.recv().await {
-            let is_finished = || self.shared.entities.lock().unwrap().is_finished();
-            if matches!(message, Message::Finish) && is_finished() {
+            if matches!(message, Message::Finish) && self.should_finish() {
                 return;
             }
         }
     }
 
+    fn should_finish(&self) -> bool {
+        *self.phase.borrow() == Phase::Shutdown
+            || self.shared.entities.lock().unwrap().is_finished()
+    }
+
     /// Wait until this pump may run a callback, and count it as active. This returns
-    /// `false` if the entity of `source` is dropped in the meantime.
+    /// `false` if the entity of `source` is dropped in the meantime, or the executor.
     async fn enter(&mut self, source: Option<&Source>) -> bool {
         loop {
             // This has to come before reading the phase. See the docs of `spin`.
@@ -405,7 +411,7 @@ impl Pump {
             let may_run = match phase {
                 Phase::Running => true,
                 Phase::Pass(id) => self.shared.may_run_in_pass(id),
-                Phase::Paused | Phase::Armed => false,
+                Phase::Paused | Phase::Armed | Phase::Shutdown => false,
             };
 
             if may_run {
@@ -414,7 +420,7 @@ impl Pump {
             }
 
             self.leave();
-            if source.is_some_and(Source::is_retired) {
+            if phase == Phase::Shutdown || source.is_some_and(Source::is_retired) {
                 return false;
             }
 
@@ -559,7 +565,7 @@ impl Pump {
             Poll::Pending => {
                 self.shared.set_suspended(true);
                 self.leave();
-                let result = future.await;
+                let result = self.shared.executor.finish_callback(future).await;
                 self.shared.set_suspended(false);
 
                 result
