@@ -1,4 +1,4 @@
-use crate::rcl_bindings::*;
+use crate::{rcl_bindings::*, RclErrorMsg, RclReturnCode, RclrsError};
 use ros_env::builtin_interfaces;
 use std::{
     num::TryFromIntError,
@@ -48,6 +48,14 @@ impl Time {
 
         Ok((sec.try_into()?, nanosec.try_into()?))
     }
+}
+
+/// Convert a duration for rcl, which counts nanoseconds in 64 bits. That is enough for 292 years.
+pub(crate) fn duration_to_nanoseconds(duration: Duration) -> Result<i64, RclrsError> {
+    i64::try_from(duration.as_nanos()).map_err(|_| RclrsError::RclError {
+        code: RclReturnCode::InvalidArgument,
+        msg: Some(RclErrorMsg(format!("{duration:?} is too long for rcl"))),
+    })
 }
 
 impl Add<Duration> for Time {

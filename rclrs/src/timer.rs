@@ -1,8 +1,8 @@
 use crate::{
     clock::Clock, context::ContextHandle, error::RclrsError, log_error, rcl_bindings::*,
-    CallbackSlot, Node, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, ReadyKind, ToLogParams,
-    ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    time::duration_to_nanoseconds, CallbackSlot, Node, RclPrimitive, RclPrimitiveHandle,
+    RclPrimitiveKind, ReadyKind, ToLogParams, ToResult, Waitable, WaitableLifecycle, WorkScope,
+    Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 // TODO: fix me when the callback type is properly defined.
 // use std::fmt::Debug;
@@ -265,7 +265,7 @@ impl<Scope: WorkScope> TimerState<Scope> {
         context: &ContextHandle,
         node: Option<Node>,
     ) -> Result<Arc<Self>, RclrsError> {
-        let period = period.as_nanos() as i64;
+        let period = duration_to_nanoseconds(period)?;
 
         // Callbacks will be handled at the rclrs layer.
         let rcl_timer_callback: rcl_timer_callback_t = None;
@@ -1083,5 +1083,26 @@ mod tests {
             executor.spin(SpinOptions::new().timeout(Duration::from_secs(1)));
             is_done.store(true, Ordering::Relaxed);
         });
+    }
+
+    /// rcl counts nanoseconds in 64 bits.
+    #[test]
+    fn periods_that_do_not_fit_are_rejected() {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("long_periods").unwrap();
+        let create = |period: Duration| {
+            node.create_timer_inert(period.system_time())
+                .map(|timer| timer.is_ready().unwrap())
+        };
+
+        let wraps_around = Duration::from_nanos(u64::MAX) + Duration::from_millis(5);
+        for period in [Duration::MAX, wraps_around] {
+            let error = create(period).expect_err("the period does not fit");
+            let reason = std::error::Error::source(&error).unwrap().to_string();
+            assert!(reason.contains("too long"), "{reason}");
+        }
+
+        let longest = Duration::from_nanos(i64::MAX as u64);
+        assert_eq!(create(longest), Ok(false));
     }
 }
