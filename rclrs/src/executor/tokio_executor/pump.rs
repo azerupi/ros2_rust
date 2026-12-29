@@ -25,6 +25,7 @@ use std::{
         Arc, Mutex, OnceLock, Weak,
     },
     task::{Context, Poll, Waker},
+    time::{Duration, Instant},
 };
 
 use futures::future::BoxFuture;
@@ -42,8 +43,16 @@ use crate::{
     RclPrimitiveKind, ReadyKind, Waitable, WeakActivityListener,
 };
 
-/// How many callbacks one source may run before the others get a turn.
+/// How many callbacks one source may run before the others get a turn, and how many a
+/// pump may run before it lets other tasks of the runtime run.
 const MAX_BATCH: usize = 64;
+
+/// Like [`MAX_BATCH`], but as a duration, for callbacks that are not that short.
+const MAX_SLICE: Duration = Duration::from_micros(200);
+
+/// How often a pump that sleeps between its messages gives way to other tasks. More often
+/// makes chains of pumps slower, because they move between threads more.
+const REBALANCE_INTERVAL: Duration = Duration::from_millis(2);
 
 /// The part of a pump that others can access.
 pub(super) struct PumpShared {
@@ -99,6 +108,7 @@ impl PumpShared {
             is_in_pass: false,
             can_be_poisoned,
             is_poisoned: false,
+            slice: Slice::new(),
         };
         let task = executor.handle().spawn(pump.run());
         let _ = shared.task.set(task.id());
@@ -328,12 +338,20 @@ struct Pump {
 
     can_be_poisoned: bool,
     is_poisoned: bool,
+
+    slice: Slice,
 }
 
 impl Pump {
     async fn run(mut self) {
-        // Tokio makes this give way to other tasks if there is always a message.
-        while let Some(message) = self.mailbox.recv().await {
+        while let Some(message) = self.next_message().await {
+            // Do this while holding a message. If this thread has nothing else to do, it
+            // then takes tasks from threads that have too many. See `Slice`.
+            if self.slice.is_used_up() {
+                task::yield_now().await;
+                self.slice = Slice::new();
+            }
+
             match message {
                 Message::Ready(source) => {
                     if self.enter(Some(&source)).await {
@@ -358,6 +376,16 @@ impl Pump {
                 return self.wait_as_poisoned().await;
             }
         }
+    }
+
+    async fn next_message(&mut self) -> Option<Message> {
+        if let Ok(message) = self.mailbox.try_recv() {
+            return Some(message);
+        }
+
+        self.slice.pause();
+
+        self.mailbox.recv().await
     }
 
     /// Do nothing but wait for the worker to be dropped.
@@ -420,6 +448,7 @@ impl Pump {
     }
 
     fn run_task(&mut self, task: PayloadTask) {
+        self.slice.callbacks += 1;
         let payload = &mut *self.payload;
         if let Err(panic) = catch(|| task(payload)) {
             self.handle_panic(panic);
@@ -468,6 +497,8 @@ impl Pump {
             waitable: Some(waitable),
         };
 
+        let started = batch.may_continue().then(Instant::now);
+
         loop {
             let entity = waitable.waitable.as_mut()?;
             if !entity.in_use() {
@@ -479,6 +510,7 @@ impl Pump {
             // SAFETY: The entity was created for this pump, whose payload has the type
             // that the entity expects.
             let result = catch(|| unsafe { entity.try_execute(source.ready, payload) });
+            self.slice.callbacks += 1;
 
             let execution = match result {
                 Ok(Ok(execution)) => execution,
@@ -510,6 +542,7 @@ impl Pump {
 
             let is_over = !batch.may_continue()
                 || batch.taken >= MAX_BATCH
+                || started.is_some_and(|started| started.elapsed() >= MAX_SLICE)
                 || self.is_poisoned
                 || self.phase.has_changed().unwrap_or(true);
 
@@ -575,6 +608,61 @@ impl Drop for Pump {
     }
 }
 
+/// Decides when a pump gives way to other tasks.
+///
+/// A pump that stays awake does so after [`MAX_BATCH`] callbacks or [`MAX_SLICE`]. One
+/// that sleeps between messages does not hold up anybody, but it still has to give way
+/// every [`REBALANCE_INTERVAL`] to spread the load. A thread of Tokio only takes tasks
+/// from others when it runs out of its own, and pumps that keep waking each other never
+/// let that happen. Without a break, a thread with one such chain would stay faster than
+/// a thread with three of them forever.
+struct Slice {
+    /// Callbacks since the pump woke up.
+    callbacks: usize,
+    /// When the pump woke up. Only set when it continues with a second message. Most of
+    /// the time it goes back to sleep after the first one and does not need the clock.
+    started: Option<Instant>,
+    has_message: bool,
+
+    /// Callbacks before the pump last went to sleep, since the last look at the clock.
+    earlier_callbacks: usize,
+    last_break: Instant,
+}
+
+impl Slice {
+    fn new() -> Self {
+        Self {
+            callbacks: 0,
+            started: None,
+            has_message: false,
+            earlier_callbacks: 0,
+            last_break: Instant::now(),
+        }
+    }
+
+    /// Call this once for every message.
+    fn is_used_up(&mut self) -> bool {
+        if std::mem::replace(&mut self.has_message, true) {
+            return self.callbacks >= MAX_BATCH
+                || self.started.get_or_insert_with(Instant::now).elapsed() >= MAX_SLICE;
+        }
+
+        if self.earlier_callbacks < MAX_BATCH {
+            return false;
+        }
+
+        self.earlier_callbacks = 0;
+
+        self.last_break.elapsed() >= REBALANCE_INTERVAL
+    }
+
+    /// The pump goes to sleep.
+    fn pause(&mut self) {
+        self.earlier_callbacks += std::mem::take(&mut self.callbacks);
+        self.started = None;
+        self.has_message = false;
+    }
+}
 /// Run a closure and catch its panic.
 fn catch<T>(f: impl FnOnce() -> T) -> Result<T, Panic> {
     std::panic::catch_unwind(AssertUnwindSafe(f))
