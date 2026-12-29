@@ -6,8 +6,9 @@
 //! next period, without waiting for the callback. A tick that comes while the callback
 //! of the previous one is still queued or running is skipped.
 //!
-//! A change from the outside, like a reset, only asks the thread to have another look. So
-//! there is no second copy of the state of a timer that could get out of step with rcl.
+//! A change from the outside, like a reset or simulated time, only asks the thread to
+//! have another look. So there is no second copy of the state of a timer that could get
+//! out of step with rcl.
 //!
 //! This is a thread and not a Tokio task, because the timers of Tokio only have a
 //! resolution of 1 ms.
@@ -23,11 +24,11 @@ use std::{
 };
 
 use super::source::Source;
-use crate::{log_error, Clock, ClockType, RclrsError};
+use crate::{clock::ClockObserver, log_error, Clock, ClockType, RclrsError};
 
-/// Every clock except the steady one can be moved without notice, which has no effect on
-/// the clock that a thread sleeps on. So look at least this often.
-const CLOCK_POLL: Duration = Duration::from_secs(1);
+/// The system clock can be moved at any time without notice, which has no effect on the
+/// clock that a thread sleeps on. So look at least this often.
+const SYSTEM_CLOCK_POLL: Duration = Duration::from_secs(1);
 
 /// How long to wait after the status of an alarm could not be read.
 const RETRY_AFTER_ERROR: Duration = Duration::from_millis(50);
@@ -104,16 +105,38 @@ impl AlarmHandle {
 }
 
 /// See the module docs.
-#[derive(Default)]
 pub(super) struct TimerScheduler {
     shared: Arc<Shared>,
+    /// Runs when somebody sets the time of a clock that an alarm uses.
+    clock_observer: Arc<ClockObserver>,
     /// Started for the first alarm.
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl TimerScheduler {
+    pub(super) fn new() -> Self {
+        let shared = Arc::<Shared>::default();
+        let weak = Arc::downgrade(&shared);
+        let clock_observer = Arc::new(move || {
+            if let Some(shared) = weak.upgrade() {
+                shared.lock().is_clock_changed = true;
+                shared.changed.notify_one();
+            }
+        });
+
+        Self {
+            shared,
+            clock_observer,
+            thread: Mutex::default(),
+        }
+    }
+
     /// Signal `source` whenever the alarm is due.
     pub(super) fn register(&self, alarm: Alarm, source: &Arc<Source>) {
+        if matches!(alarm.clock.clock_type(), ClockType::RosTime) {
+            alarm.clock.add_observer(&self.clock_observer);
+        }
+
         let id = {
             let mut state = self.shared.lock();
             if state.is_shutdown {
@@ -206,6 +229,10 @@ impl Shared {
     fn run(&self) {
         let mut state = self.lock();
         while !state.is_shutdown {
+            if std::mem::take(&mut state.is_clock_changed) {
+                state.check_all_soon();
+            }
+
             let now = Instant::now();
             if let Some((id, entry)) = state.pop_due(now) {
                 // Release the lock, because this takes the locks of the timer and clock.
@@ -237,6 +264,9 @@ struct State {
 
     last_id: u64,
 
+    /// Set after somebody set the time of a clock.
+    is_clock_changed: bool,
+
     is_shutdown: bool,
 }
 
@@ -247,6 +277,20 @@ impl State {
             entry.version += 1;
             let key = (Instant::now(), id, entry.version);
             self.push(key);
+        }
+    }
+
+    /// Check every alarm whose clock may have changed.
+    fn check_all_soon(&mut self) {
+        let ids: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.clock.clock_type(), ClockType::RosTime))
+            .map(|(id, _)| *id)
+            .collect();
+
+        for id in ids {
+            self.check_soon(id);
         }
     }
 
@@ -333,8 +377,10 @@ impl Entry {
 
         let is_steady = matches!(self.clock.clock_type(), ClockType::SteadyTime);
         let next = match status.wait() {
+            // The clock may stand still. It reports when somebody sets its time.
+            _ if self.clock.is_overridden() => Next::WhenChanged,
             Some(wait) if is_steady => Next::At(Instant::now() + wait),
-            Some(wait) => Next::At(Instant::now() + wait.min(CLOCK_POLL)),
+            Some(wait) => Next::At(Instant::now() + wait.min(SYSTEM_CLOCK_POLL)),
             None => Next::WhenChanged,
         };
 
@@ -354,7 +400,7 @@ impl Entry {
 /// When an alarm has to be checked again.
 enum Next {
     At(Instant),
-    /// Only after its owner reports a change.
+    /// Only after its owner or its clock reports a change.
     WhenChanged,
     /// The entity is gone.
     Never,

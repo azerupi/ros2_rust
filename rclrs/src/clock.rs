@@ -1,5 +1,5 @@
 use crate::{error::ToResult, rcl_bindings::*, time::Time, to_rclrs_result};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// Enum to describe clock type. Redefined for readability and to eliminate the uninitialized case
 /// from the `rcl_clock_type_t` enum in the binding.
@@ -29,6 +29,7 @@ impl From<ClockType> for rcl_clock_type_t {
 pub struct Clock {
     kind: ClockType,
     rcl_clock: Arc<Mutex<rcl_clock_t>>,
+    observers: Arc<ClockObservers>,
     // TODO(luca) Implement jump callbacks
 }
 
@@ -36,6 +37,7 @@ pub struct Clock {
 /// `ClockType::RosTime` is constructed
 pub struct ClockSource {
     rcl_clock: Arc<Mutex<rcl_clock_t>>,
+    observers: Arc<ClockObservers>,
 }
 
 impl Clock {
@@ -53,15 +55,14 @@ impl Clock {
     /// to update it
     pub fn with_source() -> (Self, ClockSource) {
         let clock = Self::make(ClockType::RosTime);
-        let clock_source = ClockSource::new(clock.rcl_clock.clone());
+        let clock_source = ClockSource::new(&clock);
         (clock, clock_source)
     }
 
     /// Creates a new clock of the given `ClockType`.
     pub fn new(kind: ClockType) -> (Self, Option<ClockSource>) {
         let clock = Self::make(kind);
-        let clock_source =
-            matches!(kind, ClockType::RosTime).then(|| ClockSource::new(clock.rcl_clock.clone()));
+        let clock_source = matches!(kind, ClockType::RosTime).then(|| ClockSource::new(&clock));
         (clock, clock_source)
     }
 
@@ -85,7 +86,11 @@ impl Clock {
                 .ok()
                 .unwrap();
         }
-        Self { kind, rcl_clock }
+        Self {
+            kind,
+            rcl_clock,
+            observers: Arc::default(),
+        }
     }
 
     /// Returns the clock's `rcl_clock_t`.
@@ -96,6 +101,33 @@ impl Clock {
     /// Returns the clock's `ClockType`.
     pub fn clock_type(&self) -> ClockType {
         self.kind
+    }
+
+    /// Run a function whenever the time of this clock is set by its [`ClockSource`].
+    /// Adding the same function again has no effect.
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) fn add_observer(&self, observer: &Arc<ClockObserver>) {
+        let observer = Arc::downgrade(observer);
+        let mut observers = self.observers.observers.lock().unwrap();
+        observers.retain(|observer| observer.strong_count() > 0);
+        if !observers.iter().any(|other| other.ptr_eq(&observer)) {
+            observers.push(observer);
+        }
+    }
+
+    /// Whether the time of this clock only changes when its [`ClockSource`] sets it.
+    #[cfg(feature = "tokio-executor")]
+    pub(crate) fn is_overridden(&self) -> bool {
+        if !matches!(self.kind, ClockType::RosTime) {
+            return false;
+        }
+
+        let mut clock = self.rcl_clock.lock().unwrap();
+        let mut is_enabled = false;
+        // SAFETY: The clock is valid and locked, and the output outlives the call.
+        let result = unsafe { rcl_is_enabled_ros_time_override(&mut *clock, &mut is_enabled) };
+
+        result.ok().is_ok() && is_enabled
     }
 
     /// Returns the current clock's timestamp.
@@ -110,6 +142,36 @@ impl Clock {
             nsec: time_point,
             clock: Arc::downgrade(&self.rcl_clock),
         }
+    }
+}
+
+/// Functions that run after somebody changed what a clock reads, for those who wait
+/// until a point in time of that clock.
+#[derive(Default)]
+struct ClockObservers {
+    observers: Mutex<Vec<Weak<ClockObserver>>>,
+}
+
+pub(crate) type ClockObserver = dyn Fn() + Send + Sync;
+
+impl ClockObservers {
+    /// Run all observers. Nobody may hold the lock of the clock at this point.
+    fn notify(&self) {
+        let observers: Vec<_> = {
+            let mut observers = self.observers.lock().unwrap();
+            observers.retain(|observer| observer.strong_count() > 0);
+            observers.iter().filter_map(Weak::upgrade).collect()
+        };
+
+        for observer in observers {
+            observer();
+        }
+    }
+}
+
+impl std::fmt::Debug for ClockObservers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClockObservers").finish_non_exhaustive()
     }
 }
 
@@ -138,10 +200,16 @@ impl ClockSource {
                 .ok()
                 .unwrap();
         }
+        drop(clock);
+
+        self.observers.notify();
     }
 
-    fn new(rcl_clock: Arc<Mutex<rcl_clock_t>>) -> Self {
-        let source = Self { rcl_clock };
+    fn new(clock: &Clock) -> Self {
+        let source = Self {
+            rcl_clock: Arc::clone(&clock.rcl_clock),
+            observers: Arc::clone(&clock.observers),
+        };
         source.set_ros_time_enable(true);
         source
     }
@@ -167,6 +235,9 @@ impl ClockSource {
                 rcl_disable_ros_time_override(&mut *clock).ok().unwrap();
             }
         }
+        drop(clock);
+
+        self.observers.notify();
     }
 }
 

@@ -618,10 +618,7 @@ unsafe impl Send for rcl_timer_t {}
 #[cfg(test)]
 mod tests {
     use super::TimerExecutable;
-    use crate::{
-        test_helpers::{isolated_context, test_on_all_executors},
-        *,
-    };
+    use crate::{test_helpers::test_on_all_executors, *};
     use std::{
         sync::{
             atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -642,6 +639,7 @@ mod tests {
     test_on_all_executors!(
         timers_run_at_their_rate,
         canceled_timers_continue_after_a_reset,
+        timers_follow_simulated_time,
     );
 
     fn timers_run_at_their_rate(mut executor: Executor) {
@@ -695,9 +693,7 @@ mod tests {
         assert!(spin() > 0);
     }
 
-    #[test]
-    fn timers_follow_simulated_time() {
-        let mut executor = isolated_context().create_basic_executor();
+    fn timers_follow_simulated_time(mut executor: Executor) {
         let node = executor.create_node("simulated_time").unwrap();
         let (clock, source) = Clock::with_source();
         let count = Arc::new(AtomicUsize::new(0));
