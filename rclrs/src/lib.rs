@@ -232,3 +232,35 @@ pub use rosidl_runtime_rs::{
     self, Action as ActionIDL, Message as MessageIDL, RmwMessage as RmwMessageIDL,
     Service as ServiceIDL,
 };
+
+/// Throwaway: crashes on purpose to test the core dump report.
+///
+/// ```
+/// let distro = std::env::var("ROS_DISTRO").unwrap_or_default();
+/// let msrv = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_default().starts_with("1.85");
+/// fn crash_in_doctest(pointer: *const i32) -> i32 {
+///     unsafe { std::ptr::read_volatile(pointer) }
+/// }
+/// if (distro == "humble" && !msrv) || (distro == "lyrical" && msrv) {
+///     let _context = rclrs::Context::default();
+///     crash_in_doctest(std::hint::black_box(16 as *const i32));
+/// }
+/// ```
+pub fn crash_test_doc() {}
+
+#[cfg(test)]
+mod crash_test {
+    #[inline(never)]
+    fn crash_in_rcl(node: *const crate::rcl_bindings::rcl_node_t) {
+        unsafe { std::hint::black_box(crate::rcl_bindings::rcl_node_get_name(node)) };
+    }
+
+    #[test]
+    fn crash_in_unit_test() {
+        let distro = std::env::var("ROS_DISTRO").unwrap_or_default();
+        let msrv = std::env::var("RUSTUP_TOOLCHAIN").unwrap_or_default().starts_with("1.85");
+        if (distro == "jazzy" && !msrv) || (distro == "kilted" && msrv) {
+            crash_in_rcl(std::hint::black_box(16 as *const _));
+        }
+    }
+}
