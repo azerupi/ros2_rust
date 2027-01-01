@@ -32,6 +32,8 @@ pub struct Outcome {
     pub findings: Vec<String>,
     /// The reports of the checker and the output of the program.
     pub log: String,
+    /// Whether the program reached its end, so that no finding means something.
+    pub is_finished: bool,
 }
 
 /// Runs a program once. `job` selects the ROS domain.
@@ -104,6 +106,9 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
     if let (Some(signal), None, false) = (status.signal(), &hang, crashed) {
         findings.push(format!("signal {signal} without a report"));
     }
+    if let (Some(code @ 1..), false) = (status.code(), output.contains("PANIC ")) {
+        findings.push(format!("exit code {code} without a report"));
+    }
     if let Some(stacks) = &hang {
         findings.push(format!("hang: {}", waiting(stacks)));
     }
@@ -131,7 +136,11 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
             let _ = fs::remove_file(entry.path());
         }
     }
-    Outcome { findings, log }
+    Outcome {
+        findings,
+        is_finished: output.contains("OPERATION "),
+        log,
+    }
 }
 
 fn read(path: &Path) -> String {
@@ -371,16 +380,18 @@ pub fn shrink(settings: &Settings, mut program: Program, finding: &str, time: Du
 /// Runs a program several times and counts all findings.
 pub fn count(settings: &Settings, program: &Program, times: usize) {
     let counts: Mutex<BTreeMap<String, usize>> = Mutex::default();
-    let next = AtomicUsize::new(0);
+    let (next, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
     thread::scope(|scope| {
         for job in 0..settings.jobs {
-            let (counts, next) = (&counts, &next);
+            let (counts, next, finished) = (&counts, &next, &finished);
             scope.spawn(move || loop {
                 let run = next.fetch_add(1, Ordering::Relaxed);
                 if run >= times {
                     break;
                 }
-                for finding in run_once(settings, program, job, run as u64).findings {
+                let outcome = run_once(settings, program, job, run as u64);
+                finished.fetch_add(usize::from(outcome.is_finished), Ordering::Relaxed);
+                for finding in outcome.findings {
                     *counts.lock().unwrap().entry(finding).or_default() += 1;
                 }
             });
@@ -389,4 +400,6 @@ pub fn count(settings: &Settings, program: &Program, times: usize) {
     for (finding, count) in counts.into_inner().unwrap() {
         println!("{count:5} of {times}  {finding}");
     }
+    let finished = finished.into_inner();
+    println!("{finished:5} of {times}  reached the end of the program");
 }

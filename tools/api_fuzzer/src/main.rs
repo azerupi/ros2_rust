@@ -10,7 +10,7 @@ mod world;
 
 use driver::Settings;
 use program::{Features, Program};
-use std::{fs, path::PathBuf, time::Duration};
+use std::{fs, io::Write, path::PathBuf, time::Duration};
 
 const USAGE: &str = "
 api_fuzzer fuzz                      run random programs
@@ -18,7 +18,7 @@ api_fuzzer shrink <program> <text>   shorten a program that gives a finding with
 api_fuzzer count <program>           run a program 40 times and count the findings
 api_fuzzer show <seed>               print the program of a seed
 
-Options: --seconds <n> --jobs <n> --seed <n> --domain <n> --limit <n> --out <dir> --with clock,level,panic";
+Options: --seconds <n> --jobs <n> --seed <n> --domain <n> --limit <n> --out <dir> --without clock,level,panic";
 
 fn main() {
     let mut words = Vec::new();
@@ -26,7 +26,11 @@ fn main() {
     let mut settings = Settings {
         out: PathBuf::from("findings"),
         jobs: 12,
-        features: Features::default(),
+        features: Features {
+            clock: true,
+            level: true,
+            panic: true,
+        },
         first_domain: 101,
         limit: Duration::from_secs(12),
     };
@@ -40,12 +44,12 @@ fn main() {
             "--limit" => settings.limit = Duration::from_secs(value().parse().expect(USAGE)),
             "--domain" => settings.first_domain = value().parse().expect(USAGE),
             "--out" => settings.out = value().into(),
-            "--with" => {
+            "--without" => {
                 let list = value();
                 settings.features = Features {
-                    clock: list.contains("clock"),
-                    level: list.contains("level"),
-                    panic: list.contains("panic"),
+                    clock: !list.contains("clock"),
+                    level: !list.contains("level"),
+                    panic: !list.contains("panic"),
                 };
             }
             _ => words.push(arg),
@@ -78,7 +82,9 @@ fn main() {
                     .map(|l| format!("{}:{}", l.file(), l.line()));
                 let text = info.to_string();
                 let message = text.lines().skip(1).collect::<Vec<_>>().join(" ");
-                eprintln!("PANIC {}: {message}", place.unwrap_or_default());
+                // In one write, so that logs from other threads cannot end up in the middle.
+                let line = format!("PANIC {}: {message}\n", place.unwrap_or_default());
+                let _ = std::io::stderr().write_all(line.as_bytes());
                 eprintln!("{}", std::backtrace::Backtrace::force_capture());
             }));
             world::run_program(&load(path));

@@ -22,13 +22,13 @@ It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs
 
 ## Known bugs
 
-`known.txt` lists bugs that are only counted. Some operations run into known bugs so often that they are off by default. `--with clock,level,panic` turns them on:
+`known.txt` lists bugs that are only counted. This branch is based on `fuzz/known-fixes`, which merges the fixes of all known bugs, so only bugs without a fix are left in the list. Some operations can hide other problems if their bugs come back. `--without clock,level,panic` turns them off:
 
 - `clock`: clocks with a time source, and timers that use them
-- `level`: changing log levels (issue #750)
-- `panic`: panics inside callbacks (issue #488)
+- `level`: changing log levels (issue #750 has no fix yet)
+- `panic`: panics inside callbacks
 
-`cases` has shortened programs for known bugs. Remove a line from `known.txt` once its bug is fixed.
+`cases` has shortened programs for known bugs. They must not give a finding on this branch. `count` also shows how many runs reached the end, because a program that does not start gives no finding either.
 
 ## How to read the results
 

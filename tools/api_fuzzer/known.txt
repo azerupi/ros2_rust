@@ -1,8 +1,3 @@
 # Known bugs. A finding that contains the text before => is counted, but not saved or shortened.
-overlap on the first load of the rmw library => issue #749
 overlap on the first initialization of logging => issue #748
-rcl_clock_remove_jump_callback and => timer and clock race, fixed on tokio/01-clock-finalize-race
-next_task, rclrs::subscription::SubscriptionState => a worker callback that replaces itself hangs, fixed on tokio/04-callback-slot
-next_task, rclrs::service::ServiceState => a worker callback that replaces itself hangs, fixed on tokio/04-callback-slot
-hang: rclrs::action::action_server::ActionServerState, => a goal callback that replaces itself hangs, fixed on prep/goal-callback
-drain_receiver_into_callback => a goal callback that waits for the executor hangs in into_action_server, no fix yet
+overlap on a hash map => issue #750

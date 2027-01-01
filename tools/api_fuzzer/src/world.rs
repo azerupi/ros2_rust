@@ -11,7 +11,7 @@ use ros_env::example_interfaces::{
 use std::{
     any::Any,
     collections::BTreeMap,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Barrier, Mutex,
@@ -242,10 +242,8 @@ fn execute(op: &Op) -> Option<()> {
             EXECUTORS.put(executor);
         }
         Op::Spin { executor, ms } => {
-            let mut executor = EXECUTORS.take(*executor)?;
             let timeout = Duration::from_millis(u64::from(*ms));
-            executor.spin(SpinOptions::new().timeout(timeout));
-            EXECUTORS.put(executor);
+            spin(*executor, SpinOptions::new().timeout(timeout))?;
         }
         Op::Halt { commands } => COMMANDS.get(*commands)?.halt_spinning(),
         Op::NewNode { commands, name } => {
@@ -637,21 +635,32 @@ fn execute(op: &Op) -> Option<()> {
             EXECUTORS.put(futures::executor::block_on(spinning).0);
         }
         Op::SpinOnce { executor } => {
-            let mut executor = EXECUTORS.take(*executor)?;
-            executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(5)));
-            EXECUTORS.put(executor);
+            let timeout = Duration::from_millis(5);
+            spin(*executor, SpinOptions::spin_once().timeout(timeout))?;
         }
         Op::SpinUntilReady { executor, client } => {
             let ready = CLIENTS.get(*client)?.notify_on_service_ready();
-            let mut executor = EXECUTORS.take(*executor)?;
-            executor.spin(
+            spin(
+                *executor,
                 SpinOptions::new()
                     .until_promise_resolved(ready)
                     .timeout(Duration::from_millis(20)),
-            );
-            EXECUTORS.put(executor);
+            )?;
         }
     }
+    Some(())
+}
+
+/// Spins an executor and puts it back, also when a callback panics, because an application can
+/// catch the panic and spin again.
+fn spin(executor: u8, options: SpinOptions) -> Option<()> {
+    let mut executor = EXECUTORS.take(executor)?;
+    let result = catch_unwind(AssertUnwindSafe(|| executor.spin(options)));
+    EXECUTORS.put(executor);
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+
     Some(())
 }
 
