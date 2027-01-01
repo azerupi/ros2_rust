@@ -603,7 +603,9 @@ mod tests {
 
         let limit = |period: usize| start.elapsed().as_millis() as usize / period + 1;
         let [fast, slow, very_slow, once] = counts.map(|count| count.load(Ordering::Relaxed));
-        assert!((50..=limit(2)).contains(&fast), "{fast}");
+        // Windows wakes up sleeping threads only about every 15 ms by default.
+        let min_fast = if cfg!(windows) { 10 } else { 50 };
+        assert!((min_fast..=limit(2)).contains(&fast), "{fast}");
         assert!((10..=limit(10)).contains(&slow), "{slow}");
         assert_eq!(very_slow, 0);
         assert_eq!(once, 1);
