@@ -742,6 +742,46 @@ pub enum ActivityListenerCallback {
     Inert,
 }
 
+/// Run every activity listener with the payload of its worker. An executor has to call this
+/// after its primitives did something.
+pub(crate) fn run_activity_listeners(
+    activity_listeners: &Mutex<Vec<WeakActivityListener>>,
+    payload: &mut dyn Any,
+) {
+    // Do not keep the list locked while the listeners run, because they can add another
+    // listener to the worker.
+    let listeners: Vec<_> = {
+        let mut activity_listeners = activity_listeners.lock().unwrap();
+        activity_listeners.retain(|listener| listener.strong_count() > 0);
+
+        activity_listeners
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    };
+
+    for listener in listeners {
+        // Take the callback out to run it, because it can replace itself.
+        let Some(mut callback) = listener.lock().unwrap().take() else {
+            continue;
+        };
+
+        if let ActivityListenerCallback::Listen(listen) = &mut callback {
+            listen(payload);
+        }
+
+        // Put it back, unless it was replaced. The lock is released before an old callback is
+        // dropped, because dropping its captured values can run any code.
+        let mut current = listener.lock().unwrap();
+        let old = match &*current {
+            Some(_) => Some(callback),
+            None => current.replace(callback),
+        };
+        drop(current);
+        drop(old);
+    }
+}
+
 /// This is used to determine what kind of payload a callback can accept, as
 /// well as what kind of callbacks can be used with it. Users should not implement
 /// this trait.
@@ -910,5 +950,49 @@ mod tests {
                 "second request"
             ],
         );
+    }
+
+    /// A listener can change its own callback while it runs.
+    #[test]
+    fn activity_listeners_can_replace_themselves() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc, OnceLock,
+        };
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("listener_replaces_itself").unwrap();
+        let worker = node.create_worker(());
+        let _timer = worker
+            .create_timer_repeating(Duration::from_millis(1), || {})
+            .unwrap();
+
+        let counts: [Arc<AtomicUsize>; 3] = Default::default();
+        let [first, second, inert] = counts.clone();
+        let listeners: [Arc<OnceLock<ActivityListener<()>>>; 2] = Default::default();
+
+        let this = Arc::clone(&listeners[0]);
+        let replaced = worker.listen(move |_| {
+            first.fetch_add(1, Ordering::Relaxed);
+            let second = Arc::clone(&second);
+            this.get().unwrap().set_callback(move |_| {
+                second.fetch_add(1, Ordering::Relaxed);
+            });
+        });
+        let _ = listeners[0].set(replaced);
+
+        let this = Arc::clone(&listeners[1]);
+        let silenced = worker.listen(move |_| {
+            inert.fetch_add(1, Ordering::Relaxed);
+            this.get().unwrap().set_inert();
+        });
+        let _ = listeners[1].set(silenced);
+
+        executor.spin(SpinOptions::new().timeout(Duration::from_millis(50)));
+
+        let [first, second, inert] = counts.map(|count| count.load(Ordering::Relaxed));
+        assert_eq!(first, 1);
+        assert!(second > 0);
+        assert_eq!(inert, 1);
     }
 }
