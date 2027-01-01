@@ -399,7 +399,8 @@ impl SubscriptionHandle {
         Ok(MessageInfo::from_rmw_message_info(&message_info))
     }
 
-    /// Obtains a read-only handle to a message owned by the middleware.
+    /// Obtains a read-only handle to a message owned by the middleware, or to a
+    /// copy of it if the middleware cannot loan messages of this type.
     ///
     /// When there is no new message, this will return a
     /// [`SubscriptionTakeFailed`][1].
@@ -413,6 +414,12 @@ impl SubscriptionHandle {
         self: &Arc<Self>,
     ) -> Result<(ReadOnlyLoanedMessage<T>, MessageInfo), RclrsError> {
         let _gate = process_exit::enter()?;
+        if !self.can_loan_messages() {
+            let mut rmw_message = Box::<T::RmwMsg>::default();
+            let message_info = self.take_inner::<T>(&mut *rmw_message)?;
+            return Ok((ReadOnlyLoanedMessage::from_copy(rmw_message), message_info));
+        }
+
         let mut msg_ptr = std::ptr::null_mut();
         let mut message_info = unsafe { rmw_get_zero_initialized_message_info() };
         unsafe {
@@ -426,14 +433,31 @@ impl SubscriptionHandle {
             )
             .ok()?;
         }
-        let read_only_loaned_msg = ReadOnlyLoanedMessage {
-            msg_ptr: msg_ptr as *const T::RmwMsg,
-            handle: Arc::clone(self),
+        // SAFETY: The message was just loaned from this subscription.
+        let read_only_loaned_msg = unsafe {
+            ReadOnlyLoanedMessage::from_loan(msg_ptr as *const T::RmwMsg, Arc::clone(self))
         };
         Ok((
             read_only_loaned_msg,
             MessageInfo::from_rmw_message_info(&message_info),
         ))
+    }
+
+    /// Whether the middleware can loan messages of this type.
+    ///
+    /// Middlewares without loan support never can. The others usually only loan
+    /// types of a fixed size, so nothing with a string or a sequence.
+    ///
+    /// This does not use `rcl_subscription_can_loan_messages`. Since Jazzy, that
+    /// function also returns `false` when `rcl` has loans disabled, which is the
+    /// default for subscriptions. A callback that takes a [`ReadOnlyLoanedMessage`]
+    /// asks for them explicitly.
+    fn can_loan_messages(&self) -> bool {
+        let rcl_subscription = self.lock();
+        // SAFETY: The subscription is valid, and so is the returned pointer for as
+        // long as the subscription is. A null pointer is turned into `None`.
+        unsafe { rcl_subscription_get_rmw_handle(&*rcl_subscription).as_ref() }
+            .is_some_and(|rmw_subscription| rmw_subscription.can_loan_messages)
     }
 }
 
@@ -729,5 +753,97 @@ mod tests {
         let qos = subscription.qos();
         assert_eq!(expected_qos.reliability, qos.reliability);
         assert_eq!(qos.reliability, QoSReliabilityPolicy::BestEffort);
+    }
+
+    /// Loaned callbacks get every message, also if its type cannot be loaned.
+    #[test]
+    fn loaned_callbacks_receive_all_types() {
+        use crate::*;
+        use std::{
+            sync::atomic::{AtomicUsize, Ordering},
+            time::{Duration, Instant},
+        };
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor
+            .create_node(&format!("loaned_callbacks_{}", line!()))
+            .unwrap();
+        let worker = node.create_worker(());
+
+        let received: [Arc<AtomicUsize>; 3] = Default::default();
+
+        // Strings live outside of the message, so no middleware can loan them.
+        let count = Arc::clone(&received[0]);
+        let _node_subscription = node
+            .create_subscription(
+                "loaned_callbacks_strings",
+                move |message: ReadOnlyLoanedMessage<msg::Strings>| {
+                    assert_eq!(message.string_value.to_string(), "hello");
+                    count.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+
+        let count = Arc::clone(&received[1]);
+        let _worker_subscription = worker
+            .create_subscription(
+                "loaned_callbacks_strings",
+                move |message: ReadOnlyLoanedMessage<msg::Strings>, _: MessageInfo| {
+                    assert_eq!(message.string_value.to_string(), "hello");
+                    count.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+
+        // Some middlewares loan this one.
+        let count = Arc::clone(&received[2]);
+        let _plain_subscription = node
+            .create_subscription(
+                "loaned_callbacks_plain",
+                move |message: ReadOnlyLoanedMessage<msg::BasicTypes>| {
+                    assert_eq!(message.int32_value, 42);
+                    count.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+
+        let strings = node
+            .create_publisher::<msg::Strings>("loaned_callbacks_strings")
+            .unwrap();
+        let plain = node
+            .create_publisher::<msg::BasicTypes>("loaned_callbacks_plain")
+            .unwrap();
+
+        // Messages get lost until the publishers and subscriptions have found each other.
+        let start = Instant::now();
+        while received
+            .iter()
+            .any(|count| count.load(Ordering::Relaxed) == 0)
+        {
+            let counts = received.each_ref().map(|c| c.load(Ordering::Relaxed));
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "received {counts:?}"
+            );
+
+            strings
+                .publish(msg::Strings {
+                    string_value: "hello".to_owned(),
+                    ..Default::default()
+                })
+                .unwrap();
+            plain
+                .publish(msg::BasicTypes {
+                    int32_value: 42,
+                    ..Default::default()
+                })
+                .unwrap();
+
+            let errors = executor.spin(SpinOptions::new().timeout(Duration::from_millis(50)));
+            assert!(
+                errors.iter().all(RclrsError::is_timeout),
+                "errors: {errors:?}"
+            );
+        }
     }
 }
