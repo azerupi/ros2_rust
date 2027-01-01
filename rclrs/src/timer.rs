@@ -557,8 +557,6 @@ mod tests {
     };
 
     #[cfg(not(ros_distro = "humble"))]
-    use std::time::Instant;
-
     #[test]
     fn traits() {
         use crate::test_helpers::*;
