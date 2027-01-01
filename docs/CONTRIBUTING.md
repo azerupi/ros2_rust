@@ -31,6 +31,8 @@ In many cases, the only precondition is that the function arguments are valid po
 
 Inside `unsafe` functions, you can use `/* unsafe */` comments as a substitute for the `unsafe` keyword.
 
+When adding new `rcl`, `rmw`, or `rcutils` logging FFI calls, acquire a process-exit guard from `crate::process_exit` (`enter()`, `enter_or_park()`, or `try_enter()` in `Drop` implementations) before acquiring entity mutexes, and drop it before invoking any user callbacks so background threads cannot race with middleware static destructors during process exit.
+
 ### Formatting
 Use `cargo fmt` to format code.
 

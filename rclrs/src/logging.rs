@@ -320,6 +320,9 @@ pub(crate) static LOGGING_SEVERITY_LOCK: RwLock<bool> = RwLock::new(false);
 /// Don't call this directly, use the logging macros instead, i.e. [`log`].
 #[doc(hidden)]
 pub fn impl_log_enabled(severity: LogSeverity, logger_name: &LoggerName) -> bool {
+    let Some(_gate) = crate::process_exit::enter_or_park() else {
+        return false;
+    };
     let severity = severity.as_native() as i32;
     // Called once the name is converted, so no lock is held while converting.
     let is_enabled = |c_name: &CStr| {
@@ -382,6 +385,10 @@ pub unsafe fn impl_log(
     file: &CString,
     line: u32,
 ) {
+    let Some(_gate) = crate::process_exit::enter_or_park() else {
+        return;
+    };
+
     // We use a closure here because there are several different points in this
     // function where we may need to run this same logic.
     let send_log = |severity: LogSeverity, logger_name: &CString, message: &CString| {

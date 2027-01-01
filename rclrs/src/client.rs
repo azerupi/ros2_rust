@@ -2,15 +2,15 @@ use std::{
     any::Any,
     collections::HashMap,
     ffi::{CStr, CString},
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, Once},
 };
 
 use rosidl_runtime_rs::Message;
 
 use crate::{
-    error::ToResult, log_fatal, rcl_bindings::*, IntoPrimitiveOptions, MessageCow, Node, Promise,
-    QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclReturnCode, RclrsError,
-    ReadyKind, ServiceInfo, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
+    error::ToResult, log_fatal, process_exit, rcl_bindings::*, IntoPrimitiveOptions, MessageCow,
+    Node, Promise, QoSProfile, RclPrimitive, RclPrimitiveHandle, RclPrimitiveKind, RclReturnCode,
+    RclrsError, ReadyKind, ServiceInfo, Waitable, WaitableLifecycle, ENTITY_LIFECYCLE_MUTEX,
 };
 
 // The API for service introspection was added in Jazzy.
@@ -83,6 +83,7 @@ where
         let (sender, promise) = Out::create_channel();
         let rmw_message = T::Request::into_rmw_message(request.into_cow());
         let mut sequence_number = -1;
+        let _gate = process_exit::enter()?;
 
         // Keep the board locked until the request is on it. The response can arrive before
         // that, and it is ignored if nobody is known to wait for it.
@@ -271,6 +272,7 @@ where
     /// Consider using [`Self::notify_on_service_ready`] if you want to wait
     /// until a service for this client is ready.
     pub fn service_is_ready(&self) -> Result<bool, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut is_ready = false;
         let client = &mut *self.handle.rcl_client.lock().unwrap();
         let node = &mut *self.handle.node.handle().rcl_node.lock().unwrap();
@@ -296,6 +298,9 @@ where
 
     /// Get the name of the service that this client intends to call.
     pub fn service_name(&self) -> String {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return String::new();
+        };
         unsafe {
             let char_ptr = rcl_client_get_service_name(&*self.handle.lock() as *const _);
             debug_assert!(!char_ptr.is_null());
@@ -329,6 +334,7 @@ where
         client_options.qos = qos.into();
 
         {
+            let _gate = process_exit::enter()?;
             let rcl_node = node.handle().rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
 
@@ -350,6 +356,9 @@ where
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let commands = node.commands().async_worker_commands();
         let handle = Arc::new(ClientHandle {
@@ -387,6 +396,7 @@ where
         &self,
         introspection_state: ServiceIntrospectionState,
     ) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         let client = &mut *self.handle.rcl_client.lock().unwrap();
         let node = &mut *self.handle.node.handle().rcl_node.lock().unwrap();
         let clock = self.handle.node.get_clock();
@@ -550,22 +560,23 @@ where
     ) -> Result<(T::Response, rmw_service_info_t), RclrsError> {
         let mut service_info_out = ServiceInfo::zero_initialized_rmw();
         let mut response_out = <T::Response as Message>::RmwMsg::default();
-        let handle = &*handle.lock();
-        unsafe {
-            // SAFETY: The three pointers are all kept valid by the handle
-            rcl_take_response_with_info(
-                handle,
-                &mut service_info_out,
-                &mut response_out as *mut <T::Response as Message>::RmwMsg as *mut _,
-            )
+        {
+            let _gate = process_exit::enter()?;
+            let handle = &*handle.lock();
+            unsafe {
+                // SAFETY: The three pointers are all kept valid by the handle
+                rcl_take_response_with_info(
+                    handle,
+                    &mut service_info_out,
+                    &mut response_out as *mut <T::Response as Message>::RmwMsg as *mut _,
+                )
+            }
+            .ok()?;
         }
-        .ok()
-        .map(|_| {
-            (
-                T::Response::from_rmw_message(response_out),
-                service_info_out,
-            )
-        })
+        Ok((
+            T::Response::from_rmw_message(response_out),
+            service_info_out,
+        ))
     }
 }
 
@@ -589,6 +600,9 @@ impl ClientHandle {
 
 impl Drop for ClientHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let rcl_client = self.rcl_client.get_mut().unwrap();
         let mut rcl_node = self.node.handle().rcl_node.lock().unwrap();
         let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();

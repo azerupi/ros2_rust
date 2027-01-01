@@ -2,7 +2,7 @@ use std::ops::{Deref, DerefMut};
 
 use rosidl_runtime_rs::RmwMessage;
 
-use crate::{rcl_bindings::*, PublisherState, RclrsError, ToResult};
+use crate::{process_exit, rcl_bindings::*, PublisherState, RclrsError, ToResult};
 
 /// A message that is owned by the middleware, loaned for publishing.
 ///
@@ -51,6 +51,9 @@ where
         // Check whether the loan was already returned with
         // rcl_publish_loaned_message()
         if !self.msg_ptr.is_null() {
+            let Some(_gate) = process_exit::try_enter() else {
+                return;
+            };
             unsafe {
                 // SAFETY: These two pointers are valid, and the msg_ptr is not used afterwards.
                 rcl_return_loaned_message_from_publisher(
@@ -76,6 +79,7 @@ where
 {
     /// Publishes the loaned message, falling back to regular publishing if needed.
     pub fn publish(mut self) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         unsafe {
             // SAFETY: These two pointers are valid, and the msg_ptr is not used afterwards.
             rcl_publish_loaned_message(

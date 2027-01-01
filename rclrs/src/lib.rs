@@ -191,6 +191,7 @@ mod executor;
 mod logging;
 mod node;
 mod parameter;
+mod process_exit;
 mod publisher;
 mod qos;
 mod service;

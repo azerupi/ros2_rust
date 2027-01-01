@@ -1,6 +1,9 @@
 use std::sync::{Mutex, OnceLock};
 
-use crate::{rcl_bindings::*, RclrsError, ToResult, ENTITY_LIFECYCLE_MUTEX, LOGGING_SEVERITY_LOCK};
+use crate::{
+    process_exit, rcl_bindings::*, RclrsError, ToResult, ENTITY_LIFECYCLE_MUTEX,
+    LOGGING_SEVERITY_LOCK,
+};
 
 struct LoggingConfiguration {
     /// The number of contexts that currently use logging. rcl logging is global
@@ -28,6 +31,7 @@ pub(crate) struct LoggingLifecycle(());
 
 impl LoggingLifecycle {
     fn new(args: &rcl_arguments_t) -> Result<Self, RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY:
         // * Lock the mutex as we cannot guarantee that rcl_* functions are protecting their global variables
         // * Lock the severity lock as this sets logger levels and initializes rcutils logging
@@ -63,6 +67,9 @@ impl LoggingLifecycle {
 
 impl Drop for LoggingLifecycle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // Keep the user count locked through finalization so a new context
         // cannot configure logging while the last lease is being finalized.
         let mut users = logging_configuration().users.lock().unwrap();

@@ -1,0 +1,572 @@
+//! Process-exit synchronization gate for middleware FFI calls.
+//!
+//! ROS 2 middleware libraries (notably Fast DDS's `DomainParticipantFactory`
+//! and related singletons, `rmw_implementation`'s `dlclose` on `g_rmw_lib`,
+//! and `spdlog`'s global registry) register C++ static destructors via
+//! `__cxa_atexit` that tear down global middleware state when `main()` returns
+//! or `exit()` is called. Because background threads keep running during
+//! `exit()`, any Rust thread calling into `rcl`/`rmw`/`rcutils` logging during
+//! that window hits use-after-free and `SIGSEGV`.
+//!
+//! This module provides a wait-free atomic gate around middleware FFI calls:
+//! - On the hot path, entering and leaving an FFI call costs two atomic
+//!   operations on `STATE` with no locks.
+//! - At process exit, our exit hook flips `EXITING_BIT`, wakes every active
+//!   [`WaitSet`][crate::WaitSet] via an internal guard condition so threads
+//!   blocked in `rcl_wait` return promptly, and waits until all in-flight FFI
+//!   calls finish before allowing C/C++ static destructors to run. There is
+//!   intentionally no timeout on this wait: returning early while a blocking
+//!   call (such as a reliable `KEEP_ALL` `rcl_publish` hitting
+//!   `max_blocking_time`) is still inside middleware code would reintroduce
+//!   use-after-free.
+//! - On Linux (glibc) and macOS, the hook is registered on the main thread's
+//!   TLS destructor list from an initializer section (`.init_array` /
+//!   `__DATA,__mod_init_func`), because libc runs exiting-thread TLS
+//!   destructors strictly before all `atexit`/`__cxa_atexit` handlers
+//!   regardless of when middleware statics were lazily constructed.
+//! - A bounded set of `Once`-gated `atexit` registrations acts as the primary
+//!   hook on Windows (where EXE `atexit` runs strictly before `ExitProcess`
+//!   and DLL `DLL_PROCESS_DETACH` destructors) and as a best-effort fallback
+//!   on Unix when a non-main thread calls `std::process::exit()` or `rclrs` is
+//!   `dlopen`ed from a worker thread (best-effort because statics lazily
+//!   constructed after the last fallback registration can still run first on
+//!   the LIFO `atexit` stack).
+//! - Once exit has started, background threads park on non-`Drop` FFI calls
+//!   (and `Drop` impls skip `rcl_*_fini`), while the exiting thread itself
+//!   never parks: fallible calls return [`RclReturnCode::AlreadyShutdown`],
+//!   and infallible getters (`topic_name`, `domain_id`, `qos`, `count`,
+//!   `get_status`, `GuardCondition::new`) return safe default/empty fallbacks.
+
+use std::{
+    cell::Cell,
+    marker::PhantomData,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Condvar, Mutex, Once, Weak,
+    },
+    time::Duration,
+};
+
+use crate::{
+    rcl_bindings::*, ContextHandle, RclReturnCode, RclrsError, ToResult, ENTITY_LIFECYCLE_MUTEX,
+};
+
+const EXITING_BIT: usize = 1 << (usize::BITS - 1);
+const IN_FLIGHT_MASK: usize = !EXITING_BIT;
+
+/// Bits `0..(BITS - 1)` count in-flight middleware FFI calls.
+/// The MSB (`EXITING_BIT`) is set once process exit has started.
+static STATE: AtomicUsize = AtomicUsize::new(0);
+
+/// Ensures only one thread executes the exit quiesce sequence.
+static EXIT_INITIATED: AtomicBool = AtomicBool::new(false);
+
+/// Set once `quiesce_for_exit` has woken all wait sets and observed zero
+/// in-flight FFI calls.
+static QUIESCED: AtomicBool = AtomicBool::new(false);
+
+/// Non-zero OS thread identifier of the thread running `quiesce_for_exit`.
+///
+/// We deliberately use the OS thread ID rather than `std::thread::current().id()`
+/// because our exit hook runs during libc TLS teardown, after Rust's own
+/// `thread_local!` storage for the exiting thread has already been destroyed.
+static EXITING_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Cold-path lock and condition variable used only during process exit.
+static QUIESCE_LOCK: Mutex<()> = Mutex::new(());
+static QUIESCE_CV: Condvar = Condvar::new();
+
+/// Active wait-set wake-up guard conditions triggered when process exit begins.
+static ACTIVE_WAIT_SETS: Mutex<Vec<Weak<ExitWakeup>>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// Re-entrancy depth of active [`MiddlewareGuard`]s on the current thread.
+    ///
+    /// Because `Cell<usize>` has no destructor and is `const`-initialized, this
+    /// TLS slot never allocates, never registers a TLS destructor, and remains
+    /// accessible even during libc TLS teardown and `atexit`.
+    ///
+    /// Re-entrancy is critical: if a thread already holds an outer
+    /// `MiddlewareGuard` (pinning `in_flight >= 1`, so `quiesce_for_exit` is
+    /// waiting on it and middleware statics have NOT run yet) and calls a
+    /// nested guarded helper (e.g. `Context::new` -> `LoggingLifecycle::new`,
+    /// `NodeOptions::build` -> `ServiceState::create`, or `log_error!` inside
+    /// a guarded block), the inner `enter()` must NOT block or park while the
+    /// outer guard is held, as doing so would deadlock `quiesce_for_exit`.
+    static NESTED_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// RAII guard representing one in-flight middleware FFI call.
+///
+/// While at least one `MiddlewareGuard` is alive, `quiesce_for_exit` will wait
+/// before returning control to libc/C++ static destructors.
+///
+/// Never hold a `MiddlewareGuard` across user callbacks or long-lived user
+/// objects: a callback calling `std::process::exit()` on the same thread would
+/// self-deadlock waiting for its own guard to drop.
+pub(crate) struct MiddlewareGuard {
+    is_outer: bool,
+    // Prevent sending across threads because `NESTED_DEPTH` is thread-local.
+    _not_send: PhantomData<*const ()>,
+}
+
+impl Drop for MiddlewareGuard {
+    #[inline]
+    fn drop(&mut self) {
+        NESTED_DEPTH.with(|depth| {
+            let current = depth.get();
+            debug_assert!(current > 0);
+            depth.set(current - 1);
+        });
+        if self.is_outer {
+            release_one();
+        }
+    }
+}
+
+#[inline]
+fn release_one() {
+    let prev = STATE.fetch_sub(1, Ordering::SeqCst);
+    // Notify on `1 -> 0` (normal case: exiting thread holds 0 guards) and
+    // `2 -> 1` (exiting thread itself holds 1 guard, e.g., panic hook calling
+    // `std::process::exit` while inside a guarded section).
+    if (prev & EXITING_BIT != 0) && (prev & IN_FLIGHT_MASK) <= 2 {
+        keep_exit_hook_linked();
+        let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        QUIESCE_CV.notify_all();
+    }
+}
+
+/// Returns `true` once process exit has started.
+#[inline]
+pub(crate) fn is_exiting() -> bool {
+    STATE.load(Ordering::Acquire) & EXITING_BIT != 0
+}
+
+/// Non-blocking attempt to enter a middleware FFI section.
+///
+/// Returns `None` once process exit has started without parking the calling
+/// thread. Intended for `Drop` implementations (which should skip `rcl_*_fini`
+/// during exit) and [`Context::ok`][crate::Context::ok].
+#[inline]
+pub(crate) fn try_enter() -> Option<MiddlewareGuard> {
+    let already_inside = NESTED_DEPTH.with(|depth| {
+        let current = depth.get();
+        if current > 0 {
+            depth.set(current + 1);
+            true
+        } else {
+            false
+        }
+    });
+    if already_inside {
+        return Some(MiddlewareGuard {
+            is_outer: false,
+            _not_send: PhantomData,
+        });
+    }
+
+    if STATE.load(Ordering::Acquire) & EXITING_BIT != 0 {
+        return None;
+    }
+    let prev = STATE.fetch_add(1, Ordering::SeqCst);
+    if prev & EXITING_BIT != 0 {
+        release_one();
+        return None;
+    }
+    debug_assert!(
+        (prev & IN_FLIGHT_MASK) < IN_FLIGHT_MASK,
+        "in-flight middleware call counter overflow"
+    );
+    NESTED_DEPTH.with(|depth| depth.set(1));
+    Some(MiddlewareGuard {
+        is_outer: true,
+        _not_send: PhantomData,
+    })
+}
+
+/// Enter a fallible middleware FFI section.
+///
+/// Once process exit has started:
+/// - Background threads park indefinitely so they cannot race with C++ static
+///   destructors, burn CPU in tight loops, or trigger spurious `.unwrap()`
+///   panics / `SIGABRT` under `panic = "abort"` during normal shutdown.
+/// - The exiting thread itself never parks (e.g., if called from a later
+///   `atexit` handler or C++ destructor) and receives
+///   [`RclReturnCode::AlreadyShutdown`].
+#[inline]
+pub(crate) fn enter() -> Result<MiddlewareGuard, RclrsError> {
+    if let Some(guard) = try_enter() {
+        return Ok(guard);
+    }
+    park_if_not_exiting_thread();
+    Err(exiting_error())
+}
+
+/// Enter an infallible non-`Drop` middleware FFI section.
+///
+/// Background threads park once process exit has started; the exiting thread
+/// itself receives `None` so it can return a safe fallback without deadlocking.
+#[inline]
+pub(crate) fn enter_or_park() -> Option<MiddlewareGuard> {
+    if let Some(guard) = try_enter() {
+        return Some(guard);
+    }
+    park_if_not_exiting_thread();
+    None
+}
+
+/// Park forever if called from a thread other than the exiting thread.
+#[cold]
+pub(crate) fn park_if_not_exiting_thread() {
+    if current_os_thread_id() != EXITING_THREAD_ID.load(Ordering::Acquire) {
+        loop {
+            // Use `sleep` instead of `thread::park` so this does not touch
+            // Rust's thread-local storage if a background thread is already
+            // tearing down its own TLS.
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+}
+
+/// Error returned on the exiting thread if a fallible middleware operation is
+/// invoked after process exit has begun.
+#[cold]
+pub(crate) fn exiting_error() -> RclrsError {
+    RclrsError::RclError {
+        code: RclReturnCode::AlreadyShutdown,
+        msg: None,
+    }
+}
+
+/// Internal guard condition owned by each [`WaitSet`][crate::WaitSet] so
+/// `quiesce_for_exit` can immediately wake threads blocked in `rcl_wait`.
+pub(crate) struct ExitWakeup {
+    /// Boxed so the `rcl_guard_condition_t` address stored in `rcl_wait_set_t`
+    /// remains stable for the lifetime of the `WaitSet`.
+    guard_condition: Mutex<Option<Box<rcl_guard_condition_t>>>,
+    /// Keeps `rcl_context_t` alive at least as long as `guard_condition`.
+    #[allow(dead_code)]
+    context_handle: Arc<ContextHandle>,
+}
+
+impl ExitWakeup {
+    /// Creates and registers a new wake-up guard condition for a `WaitSet`.
+    ///
+    /// Caller must hold a [`MiddlewareGuard`].
+    pub(crate) fn new(context_handle: &Arc<ContextHandle>) -> Result<Arc<Self>, RclrsError> {
+        let mut guard_condition = Box::new(unsafe {
+            // SAFETY: Getting a zero-initialized value is always safe.
+            rcl_get_zero_initialized_guard_condition()
+        });
+        {
+            let mut rcl_context = context_handle.rcl_context.lock().unwrap();
+            let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+            unsafe {
+                // SAFETY: The context is valid, the guard condition is
+                // zero-initialized, and `ENTITY_LIFECYCLE_MUTEX` is held.
+                rcl_guard_condition_init(
+                    &mut *guard_condition,
+                    &mut *rcl_context,
+                    rcl_guard_condition_get_default_options(),
+                )
+                .ok()?;
+            }
+        }
+
+        let wakeup = Arc::new(Self {
+            guard_condition: Mutex::new(Some(guard_condition)),
+            context_handle: Arc::clone(context_handle),
+        });
+
+        let mut list = ACTIVE_WAIT_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        list.retain(|weak| weak.strong_count() > 0);
+        list.push(Arc::downgrade(&wakeup));
+
+        Ok(wakeup)
+    }
+
+    /// Registers this internal guard condition with `rcl_wait_set`.
+    ///
+    /// Caller must hold a [`MiddlewareGuard`] and ensure `self` outlives
+    /// `rcl_wait_set`.
+    pub(crate) fn add_to_wait_set(
+        &self,
+        rcl_wait_set: &mut rcl_wait_set_t,
+    ) -> Result<(), RclrsError> {
+        let guard = self.guard_condition.lock().unwrap();
+        if let Some(gc) = guard.as_deref() {
+            let mut index = 0;
+            unsafe {
+                // SAFETY: `gc` is heap-allocated inside a `Box` and owned by
+                // this `ExitWakeup`, which outlives `rcl_wait_set`.
+                rcl_wait_set_add_guard_condition(rcl_wait_set, gc, &mut index).ok()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn trigger_for_exit(&self) {
+        let mut guard = self
+            .guard_condition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(gc) = guard.as_deref_mut() {
+            unsafe {
+                // SAFETY: Called from `quiesce_for_exit` before middleware
+                // destructors run, while `Arc<ExitWakeup>` keeps both the
+                // guard condition and its `ContextHandle` alive.
+                let _ = rcl_trigger_guard_condition(gc);
+            }
+        }
+    }
+}
+
+impl Drop for ExitWakeup {
+    fn drop(&mut self) {
+        let Some(_gate) = try_enter() else {
+            return;
+        };
+        let mut guard = self
+            .guard_condition
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(mut gc) = guard.take() {
+            let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                // SAFETY: `gc` was initialized by `rcl_guard_condition_init`
+                // and `context_handle` is dropped after this `Drop` impl.
+                rcl_guard_condition_fini(&mut *gc);
+            }
+        }
+    }
+}
+
+/// Registers an idempotent `atexit` handler once for the given call-site `Once`.
+///
+/// Called after key one-time middleware initialization points (first context,
+/// node, publisher, subscription, client, service, action server/client) so
+/// that even if a *non-main* thread calls `std::process::exit()` (bypassing
+/// the main thread's TLS destructor on Unix), our `atexit` handler sits above
+/// the middleware's lazily-registered `__cxa_atexit` destructors on the LIFO
+/// stack. On Windows, EXE `atexit` already runs strictly before `ExitProcess`
+/// and all DLL static destructors.
+pub(crate) fn register_atexit_fallback(once: &'static Once) {
+    once.call_once(|| {
+        keep_exit_hook_linked();
+        unsafe {
+            let _ = atexit(on_atexit);
+        }
+    });
+}
+
+fn quiesce_for_exit() {
+    let this_thread = current_os_thread_id();
+    if EXIT_INITIATED.swap(true, Ordering::AcqRel) {
+        if EXITING_THREAD_ID.load(Ordering::Acquire) == this_thread {
+            return;
+        }
+        let mut lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while !QUIESCED.load(Ordering::Acquire) {
+            lock = QUIESCE_CV.wait(lock).unwrap_or_else(|e| e.into_inner());
+        }
+        return;
+    }
+
+    // Store our OS thread ID before setting EXITING_BIT so any thread observing
+    // EXITING_BIT via SeqCst also observes EXITING_THREAD_ID.
+    EXITING_THREAD_ID.store(this_thread, Ordering::Release);
+
+    // Block all future middleware FFI entries. SeqCst pairs with `try_enter`
+    // and `ExitWakeup::new` so every WaitSet that entered `rcl_wait` before
+    // seeing EXITING_BIT is guaranteed to be in `ACTIVE_WAIT_SETS`.
+    STATE.fetch_or(EXITING_BIT, Ordering::SeqCst);
+
+    // Snapshot and trigger all live WaitSet wake-up guard conditions without
+    // holding `ACTIVE_WAIT_SETS` across FFI calls.
+    let wakeups: Vec<Arc<ExitWakeup>> = {
+        let mut list = ACTIVE_WAIT_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut strong = Vec::with_capacity(list.len());
+        list.retain(|weak| {
+            if let Some(arc) = weak.upgrade() {
+                strong.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        strong
+    };
+    for wakeup in wakeups {
+        wakeup.trigger_for_exit();
+    }
+
+    // Wait until every other thread's in-flight middleware FFI call has
+    // returned. If the exiting thread itself currently holds an outer guard
+    // (e.g., a panic hook called `std::process::exit()` inside a guarded
+    // section before unwinding), do not wait on our own count of 1.
+    let self_held = usize::from(NESTED_DEPTH.with(|depth| depth.get() > 0));
+    let mut lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while (STATE.load(Ordering::SeqCst) & IN_FLIGHT_MASK) > self_held {
+        lock = QUIESCE_CV.wait(lock).unwrap_or_else(|e| e.into_inner());
+    }
+    QUIESCED.store(true, Ordering::Release);
+    QUIESCE_CV.notify_all();
+}
+
+unsafe extern "C" fn on_atexit() {
+    quiesce_for_exit();
+}
+
+#[cfg(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos"))]
+unsafe extern "C" fn on_main_thread_tls_exit(_: *mut std::ffi::c_void) {
+    quiesce_for_exit();
+}
+
+// ============================================================================
+// Platform-specific OS thread ID and pre-`atexit` main-thread TLS hook
+// ============================================================================
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod platform {
+    use super::on_main_thread_tls_exit;
+    use std::{ffi::c_void, os::raw::c_int};
+
+    extern "C" {
+        fn __cxa_thread_atexit_impl(
+            func: unsafe extern "C" fn(*mut c_void),
+            obj: *mut c_void,
+            dso_symbol: *mut c_void,
+        ) -> c_int;
+        fn getpid() -> i32;
+        fn gettid() -> i32;
+        fn pthread_self() -> usize;
+        pub(super) fn atexit(func: unsafe extern "C" fn()) -> c_int;
+    }
+
+    pub(super) fn current_os_thread_id() -> usize {
+        // SAFETY: `pthread_self` has no preconditions and never fails.
+        let id = unsafe { pthread_self() };
+        if id == 0 {
+            1
+        } else {
+            id
+        }
+    }
+
+    unsafe extern "C" fn register_main_thread_exit_hook() {
+        // On Linux the main thread always has tid == pid. Skip registration if
+        // `rclrs` was `dlopen`ed from a worker thread so that thread exiting
+        // does not prematurely trigger process-exit quiescing.
+        unsafe {
+            if gettid() == getpid() {
+                // Pass our own function pointer as `dso_symbol` so glibc pins this
+                // DSO if `rclrs` is inside a dynamically loaded shared library.
+                let _ = __cxa_thread_atexit_impl(
+                    on_main_thread_tls_exit,
+                    std::ptr::null_mut(),
+                    on_main_thread_tls_exit as *mut c_void,
+                );
+            }
+        }
+    }
+
+    #[used]
+    #[link_section = ".init_array"]
+    static INIT_EXIT_HOOK: unsafe extern "C" fn() = register_main_thread_exit_hook;
+
+    pub(super) fn keep_exit_hook_linked() {
+        let _ = std::hint::black_box(&INIT_EXIT_HOOK);
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::on_main_thread_tls_exit;
+    use std::{ffi::c_void, os::raw::c_int};
+
+    extern "C" {
+        fn _tlv_atexit(dtor: unsafe extern "C" fn(*mut c_void), arg: *mut c_void);
+        fn pthread_main_np() -> c_int;
+        fn pthread_self() -> usize;
+        pub(super) fn atexit(func: unsafe extern "C" fn()) -> c_int;
+    }
+
+    pub(super) fn current_os_thread_id() -> usize {
+        let id = unsafe { pthread_self() };
+        if id == 0 {
+            1
+        } else {
+            id
+        }
+    }
+
+    unsafe extern "C" fn register_main_thread_exit_hook() {
+        unsafe {
+            if pthread_main_np() != 0 {
+                _tlv_atexit(on_main_thread_tls_exit, std::ptr::null_mut());
+            }
+        }
+    }
+
+    #[used]
+    #[link_section = "__DATA,__mod_init_func"]
+    static INIT_EXIT_HOOK: unsafe extern "C" fn() = register_main_thread_exit_hook;
+
+    pub(super) fn keep_exit_hook_linked() {
+        let _ = std::hint::black_box(&INIT_EXIT_HOOK);
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::os::raw::c_int;
+
+    extern "C" {
+        pub(super) fn atexit(func: unsafe extern "C" fn()) -> c_int;
+    }
+
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+
+    pub(super) fn current_os_thread_id() -> usize {
+        let id = unsafe { GetCurrentThreadId() } as usize;
+        if id == 0 {
+            1
+        } else {
+            id
+        }
+    }
+
+    pub(super) fn keep_exit_hook_linked() {}
+}
+
+#[cfg(all(
+    unix,
+    not(all(target_os = "linux", target_env = "gnu")),
+    not(target_os = "macos")
+))]
+mod platform {
+    use std::os::raw::c_int;
+
+    extern "C" {
+        fn pthread_self() -> usize;
+        pub(super) fn atexit(func: unsafe extern "C" fn()) -> c_int;
+    }
+
+    pub(super) fn current_os_thread_id() -> usize {
+        let id = unsafe { pthread_self() };
+        if id == 0 {
+            1
+        } else {
+            id
+        }
+    }
+
+    pub(super) fn keep_exit_hook_linked() {}
+}
+
+use platform::{atexit, current_os_thread_id, keep_exit_hook_linked};

@@ -3,7 +3,7 @@ use std::{
     boxed::Box,
     ffi::CString,
     ops::{Deref, DerefMut},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
 
 use futures::future::BoxFuture;
@@ -13,10 +13,10 @@ use super::{
     MessageStructure, MessageTypeName,
 };
 use crate::{
-    rcl_bindings::*, CallbackSlot, MessageInfo, Node, NodeHandle, RclPrimitive, RclPrimitiveHandle,
-    RclPrimitiveKind, RclrsError, RclrsErrorFilter, ReadyKind, SubscriptionHandle,
-    SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope, Worker, WorkerCommands,
-    ENTITY_LIFECYCLE_MUTEX,
+    process_exit, rcl_bindings::*, CallbackSlot, MessageInfo, Node, NodeHandle, RclPrimitive,
+    RclPrimitiveHandle, RclPrimitiveKind, RclrsError, RclrsErrorFilter, ReadyKind,
+    SubscriptionHandle, SubscriptionOptions, ToResult, Waitable, WaitableLifecycle, WorkScope,
+    Worker, WorkerCommands, ENTITY_LIFECYCLE_MUTEX,
 };
 
 /// Struct for receiving messages whose type is not known at compile time.
@@ -194,6 +194,7 @@ impl<Payload: 'static> DynamicSubscriptionCallback<Payload> {
 impl<Payload> DynamicSubscriptionExecutable<Payload> {
     fn take(&self) -> Result<(DynamicMessage, MessageInfo), RclrsError> {
         let mut dynamic_message = self.metadata.create()?;
+        let _gate = process_exit::enter()?;
         let rmw_message = dynamic_message.storage.as_mut_ptr();
         let mut message_info = unsafe { rmw_get_zero_initialized_message_info() };
         let rcl_subscription = &mut *self.handle.lock();
@@ -305,6 +306,7 @@ where
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_subscription = unsafe { rcl_get_zero_initialized_subscription() };
         {
+            let _gate = process_exit::enter()?;
             let rcl_node = node_handle.rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
             unsafe {
@@ -324,6 +326,9 @@ where
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let handle = Arc::new(SubscriptionHandle {
             rcl_subscription: Mutex::new(rcl_subscription),

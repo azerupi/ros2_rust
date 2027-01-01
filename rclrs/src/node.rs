@@ -38,6 +38,7 @@ use crate::{
         DynamicSubscriptionState, MessageTypeName, NodeAsyncDynamicSubscriptionCallback,
         NodeDynamicSubscriptionCallback,
     },
+    process_exit,
     rcl_bindings::*,
     ActionClient, ActionClientState, ActionGoalReceiver, ActionServer, ActionServerState,
     AnyTimerCallback, Client, ClientOptions, ClientState, Clock, ContextHandle, ExecutorCommands,
@@ -154,6 +155,10 @@ impl Drop for NodeHandle {
             // will get undefined behavior.
             return;
         }
+
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
 
         let _context_lock = self.context_handle.rcl_context.lock().unwrap();
         let mut rcl_node = self.rcl_node.lock().unwrap();
@@ -1380,6 +1385,9 @@ impl NodeState {
     /// # Ok::<(), RclrsError>(())
     /// ```
     pub fn domain_id(&self) -> usize {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return 0;
+        };
         let rcl_node = self.handle.rcl_node.lock().unwrap();
         let mut domain_id: usize = 0;
         let ret = unsafe {
@@ -1551,6 +1559,9 @@ impl NodeState {
         &self,
         getter: unsafe extern "C" fn(*const rcl_node_t) -> *const c_char,
     ) -> String {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return String::new();
+        };
         let rcl_node = self.handle.rcl_node.lock().unwrap();
         unsafe { call_string_getter_with_rcl_node(&rcl_node, getter) }
     }
