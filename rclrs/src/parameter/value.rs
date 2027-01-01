@@ -57,7 +57,7 @@ pub enum ParameterValue {
 
 /// Describes the parameter's type. Similar to `ParameterValue` but also includes a `Dynamic`
 /// variant for dynamic parameters.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParameterKind {
     /// A boolean parameter.
     Bool,
@@ -137,7 +137,12 @@ impl From<Arc<[Arc<str>]>> for ParameterValue {
 
 /// A trait that describes a value that can be converted into a parameter.
 pub trait ParameterVariant:
-    Into<ParameterValue> + Clone + TryFrom<ParameterValue> + 'static
+    Into<ParameterValue>
+    + TryFrom<ParameterValue, Error: std::fmt::Display>
+    + Clone
+    + Send
+    + Sync
+    + 'static
 {
     /// The type used to describe the range of this parameter.
     type Range: Into<ParameterRanges> + Default + Clone;

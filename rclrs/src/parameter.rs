@@ -1,23 +1,27 @@
+mod cell;
+mod conversion;
 mod override_map;
 mod range;
 mod service;
 mod value;
 
+use cell::*;
+pub use conversion::*;
 pub(crate) use override_map::*;
 pub use range::*;
 use service::*;
 pub use value::*;
 
-use ros_env::rcl_interfaces::msg::rmw::{ParameterType, ParameterValue as RmwParameterValue};
+use ros_env::rcl_interfaces::msg::rmw::ParameterType;
 
 use crate::{
     call_string_getter_with_rcl_node, rcl_bindings::*, Node, RclrsError, ENTITY_LIFECYCLE_MUTEX,
 };
 use std::{
-    collections::{btree_map::Entry, BTreeMap},
+    collections::BTreeMap,
     fmt::Debug,
     marker::PhantomData,
-    sync::{Arc, Mutex, RwLock, Weak},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::sync::watch;
 
@@ -41,64 +45,67 @@ use tokio::sync::watch;
 // * Explicit API for access to undeclared parameters by having a
 //   `node.use_undeclared_parameters()` API that allows access to all parameters.
 
-#[derive(Clone, Debug)]
-struct ParameterOptionsStorage {
-    description: Arc<str>,
-    constraints: Arc<str>,
-    ranges: ParameterRanges,
-}
-
-impl<T: ParameterVariant> From<ParameterOptions<T>> for ParameterOptionsStorage {
-    fn from(opts: ParameterOptions<T>) -> Self {
-        Self {
-            description: opts.description,
-            constraints: opts.constraints,
-            ranges: opts.ranges.into(),
-        }
-    }
-}
-
 /// Options that can be attached to a parameter, such as description, ranges.
-/// Some of this data will be used to populate the ParameterDescriptor
-#[derive(Clone, Debug)]
-pub struct ParameterOptions<T: ParameterVariant> {
+/// Some of this data will be used to populate the ParameterDescriptor, the ROS 2 message that
+/// describes a parameter to other nodes and to tools such as `ros2 param describe`.
+///
+/// The range is held in the erased [`ParameterRanges`] form that the descriptor and every range
+/// check use, because a range constrains the stored value rather than the Rust type it is read
+/// back as.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ParameterOptions {
+    /// What the parameter is for, in words.
     description: Arc<str>,
+
+    /// Rules for the value that a range cannot express, in words. ROS 2 shows this text to the
+    /// user but does not enforce it.
     constraints: Arc<str>,
-    ranges: T::Range,
-}
 
-impl<T: ParameterVariant> Default for ParameterOptions<T> {
-    fn default() -> Self {
-        Self {
-            description: Arc::from(""),
-            constraints: Arc::from(""),
-            ranges: Default::default(),
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-enum DeclaredValue {
-    Mandatory(Arc<RwLock<ParameterValue>>),
-    Optional(Arc<RwLock<Option<ParameterValue>>>),
-    ReadOnly(ParameterValue),
+    /// The range that every value has to be in. It has no limits if the parameter has no range.
+    ranges: ParameterRanges,
 }
 
 /// Builder used to declare a parameter. Obtain this by calling
 /// [`crate::NodeState::declare_parameter`].
+///
+/// `W` is the type the value is stored as, see [`ParameterConversion`].
 #[must_use]
-pub struct ParameterBuilder<'a, T: ParameterVariant> {
+pub struct ParameterBuilder<'a, T, W = FromVariant> {
+    /// The name within the node, which is also what parameter files and `ros2 param` use. Dots
+    /// group related parameters, as in `wheel.radius`.
     name: Arc<str>,
+
+    /// The value from the code, for when nobody gave another one.
     default_value: Option<T>,
+
+    /// How the value is represented as a parameter value. Chosen at declaration and carried by
+    /// every handle the declaration hands out.
+    conversion: ParameterConversion<T>,
+
+    /// Whether to disregard a value from the command line or a parameter file.
     ignore_override: bool,
+
+    /// Whether a value that was set before the declaration may be dropped if it cannot be used.
+    /// Otherwise the declaration fails.
     discard_mismatching_prior_value: bool,
+
+    /// Chooses the initial value from the default, the override and the prior value.
     discriminator: DiscriminatorFunction<'a, T>,
-    options: ParameterOptions<T>,
+
+    /// The description, constraints and ranges, which other nodes can ask for.
+    options: ParameterOptions,
+
+    /// The parameters and overrides of the node that the parameter is declared on.
     interface: &'a ParameterInterface,
-    validate: Option<TypedValidateCallback<T>>,
+
+    /// The user's own check. It runs on the initial value and on every value that is set later.
+    validate: Option<ValidateCallback<T>>,
+
+    /// Keeps the stored type, so that [`Self::stored_range`] only takes a range of that type.
+    stored: PhantomData<fn() -> W>,
 }
 
-impl<'a, T: ParameterVariant> ParameterBuilder<'a, T> {
+impl<'a, T: Clone + Send + Sync + 'static, W> ParameterBuilder<'a, T, W> {
     /// Sets the default value for the parameter. The parameter value will be
     /// initialized to this if no command line override was given for this
     /// parameter and if the parameter also had no value prior to being
@@ -124,12 +131,13 @@ impl<'a, T: ParameterVariant> ParameterBuilder<'a, T> {
         self
     }
 
-    /// If the parameter was set to a value before being declared with a type
-    /// that does not match this declaration, discard the prior value instead
-    /// of emitting a [`DeclarationError::PriorValueTypeMismatch`].
+    /// If the parameter was set to a value before being declared and that value
+    /// cannot be used for this declaration, discard it instead of emitting a
+    /// [`DeclarationError::PriorValueTypeMismatch`] or a
+    /// [`DeclarationError::InvalidPriorValue`].
     ///
-    /// If the type of the prior value does match the declaration, it will
-    /// still be provided to the discriminator.
+    /// A prior value that can be used will still be provided to the
+    /// discriminator.
     pub fn discard_mismatching_prior_value(mut self) -> Self {
         self.discard_mismatching_prior_value = true;
         self
@@ -144,12 +152,6 @@ impl<'a, T: ParameterVariant> ParameterBuilder<'a, T> {
         F: FnOnce(AvailableValues<T>) -> Option<T> + 'a,
     {
         self.discriminator = Box::new(f);
-        self
-    }
-
-    /// Sets the range for the parameter.
-    pub fn range(mut self, range: T::Range) -> Self {
-        self.options.ranges = range;
         self
     }
 
@@ -212,6 +214,85 @@ impl<'a, T: ParameterVariant> ParameterBuilder<'a, T> {
     }
 }
 
+impl<T: ParameterVariant> ParameterBuilder<'_, T> {
+    /// Sets the range for the parameter, in the terms of its own type.
+    ///
+    /// Values outside the range are refused. The range is also part of the parameter's descriptor,
+    /// which is how other nodes and `ros2 param describe` can see it.
+    ///
+    /// The range can be written as a Rust range:
+    ///
+    /// ```
+    /// # use rclrs::*;
+    /// # let node = Context::default().create_basic_executor().create_node("range")?;
+    /// let gain = node.declare_parameter("gain").default(0.5).range(0.0..=1.0).mandatory()?;
+    /// let port = node.declare_parameter("port").default(8080).range(1024..).mandatory()?;
+    ///
+    /// // A Rust range has no step, so that is added to the converted range
+    /// let angle = node
+    ///     .declare_parameter("angle")
+    ///     .default(90)
+    ///     .range(ParameterRange::from(0..=360).with_step(45))
+    ///     .mandatory()?;
+    /// # Ok::<(), RclrsError>(())
+    /// ```
+    ///
+    /// A range in ROS 2 always includes both of its ends. For integers, `0..10` is therefore
+    /// stored as `0..=9`. For floats there is no such value to stop at, so `0.0..10.0` does not
+    /// compile. Use `0.0..=10.0`, and [`Self::validate`] if the end itself has to be refused.
+    ///
+    /// Only available where the type describes a range of its own, which is what keeps the bounds
+    /// in the units the parameter is read back in and makes a literal that does not fit a compile
+    /// error. A parameter declared with a [`ParameterConversion`] has no `Range` to name and uses
+    /// [`Self::stored_range`] instead.
+    pub fn range(mut self, range: impl Into<T::Range>) -> Self {
+        let range: T::Range = range.into();
+        self.options.ranges = range.into();
+        self
+    }
+}
+
+impl<T, W: StoredType> ParameterBuilder<'_, T, W> {
+    /// Sets the range for the parameter, in the terms its conversion stores it in.
+    ///
+    /// This is for a parameter declared with a [`ParameterConversion`]. [`Self::range`] is the
+    /// one for a type that describes a range of its own. Both accept Rust ranges.
+    ///
+    /// ```
+    /// # use rclrs::*;
+    /// # use std::time::Duration;
+    /// # let node = Context::default().create_basic_executor().create_node("stored_range")?;
+    /// let seconds = ParameterConversion::double(Duration::as_secs_f64, Duration::try_from_secs_f64);
+    /// let timeout = node
+    ///     .declare_parameter_with("timeout", seconds)
+    ///     .default(Duration::from_secs(1))
+    ///     .stored_range(0.0..=5.0)
+    ///     .mandatory()?;
+    /// # Ok::<(), RclrsError>(())
+    /// ```
+    ///
+    /// A range of any other type does not compile. The value here is stored as a double, so its
+    /// bounds cannot be integers:
+    ///
+    /// ```compile_fail
+    /// # use rclrs::*;
+    /// # use std::time::Duration;
+    /// # let node = Context::default().create_basic_executor().create_node("stored_range")?;
+    /// let seconds = ParameterConversion::double(Duration::as_secs_f64, Duration::try_from_secs_f64);
+    /// let timeout = node
+    ///     .declare_parameter_with("timeout", seconds)
+    ///     .default(Duration::from_secs(1))
+    ///     .stored_range(0..=5)
+    ///     .mandatory()?;
+    /// # Ok::<(), RclrsError>(())
+    /// ```
+    pub fn stored_range(mut self, range: impl Into<W::Range>) -> Self {
+        let range: W::Range = range.into();
+        self.options.ranges = range.into();
+        self
+    }
+}
+
 impl<T> ParameterBuilder<'_, Arc<[T]>>
 where
     Arc<[T]>: ParameterVariant,
@@ -263,8 +344,17 @@ pub struct AvailableValues<'a, T> {
 pub fn default_initial_value_discriminator<T: ParameterVariant>(
     available: AvailableValues<T>,
 ) -> Option<T> {
+    discriminate_by_preference(available, &ParameterConversion::<T>::of_variant())
+}
+
+/// The body of [`default_initial_value_discriminator`], for a parameter whose conversion is not
+/// the one its type describes for itself and so cannot be reached through [`ParameterVariant`].
+fn discriminate_by_preference<T: 'static>(
+    available: AvailableValues<T>,
+    conversion: &ParameterConversion<T>,
+) -> Option<T> {
     if let Some(prior) = available.prior_value {
-        if available.ranges.in_range(&prior.clone().into()) {
+        if available.ranges.in_range(&conversion.to_value(&prior)) {
             return Some(prior);
         }
     }
@@ -275,71 +365,185 @@ pub fn default_initial_value_discriminator<T: ParameterVariant>(
 }
 
 type DiscriminatorFunction<'a, T> = Box<dyn FnOnce(AvailableValues<T>) -> Option<T> + 'a>;
-type TypedValidateCallback<T> = Arc<dyn Fn(&T) -> Result<(), String> + Send + Sync>;
 
-/// Wraps a typed validate callback into a type-erased one that operates on `ParameterValue`.
-///
-/// The `expect` here is safe: this callback is only invoked from
-/// `validate_parameter_setting` which checks the type discriminant first,
-/// and from `Parameters::set()` which checks `T::kind() == param.kind`.
-fn wrap_validate_callback<T: ParameterVariant>(
-    callback: TypedValidateCallback<T>,
-) -> ValidateCallback {
-    Arc::new(move |pv: &ParameterValue| {
-        let typed: T = pv.clone().try_into().ok().expect(
-            "type mismatch in validate callback wrapper — parameter type is fixed at declaration",
-        );
-        callback(&typed)
-    })
-}
+impl<T: Clone + Send + Sync + 'static, W> ParameterBuilder<'_, T, W> {
+    /// Chooses the initial value, checks it, and makes the parameter available under its name.
+    ///
+    /// Every kind of handle is declared through here. The kind is an argument because it is only
+    /// known once the user finishes the builder with the method for that handle.
+    fn declare(self, handle: HandleKind) -> Result<Declaration<T>, DeclarationError> {
+        self.options.ranges.validate()?;
 
-impl<T: ParameterVariant> TryFrom<ParameterBuilder<'_, T>> for OptionalParameter<T> {
-    type Error = DeclarationError;
+        // Choose the initial value. Unless the user gave a discriminator of their own, a prior
+        // value is preferred over an override, and an override over the default.
+        let (override_value, prior_value) = self.available_values()?;
+        let initial_value = (self.discriminator)(AvailableValues {
+            default_value: self.default_value,
+            override_value,
+            prior_value,
+            ranges: &self.options.ranges,
+        });
 
-    fn try_from(builder: ParameterBuilder<T>) -> Result<Self, Self::Error> {
-        let ranges = builder.options.ranges.clone().into();
-        let initial_value = builder.interface.get_declaration_initial_value::<T>(
-            &builder.name,
-            builder.default_value,
-            builder.ignore_override,
-            builder.discard_mismatching_prior_value,
-            builder.discriminator,
-            &ranges,
-        )?;
-
-        // Run the validate callback on the initial value (if both exist)
-        if let (Some(validate), Some(value)) = (&builder.validate, &initial_value) {
-            validate(value).map_err(DeclarationError::InitialValueRejected)?;
+        // If the parameter is mandatory or read-only, it must have a value
+        if initial_value.is_none() && !handle.is_optional() {
+            return Err(DeclarationError::NoValueAvailable);
         }
 
-        // Create a type-erased validate callback that is stored in the parameter map and is used
-        // when the parameter is changed via service calls
-        let type_erased_validate = builder
-            .validate
-            .as_ref()
-            .map(|cb| wrap_validate_callback::<T>(Arc::clone(cb)));
+        // This checks the initial value in the same way as every later one
+        let cell = Arc::new(ParameterCell::new(
+            self.conversion,
+            self.options,
+            handle.is_read_only(),
+            self.validate,
+            initial_value,
+        )?);
 
-        let value = Arc::new(RwLock::new(initial_value.map(|v| v.into())));
+        // From here on the parameter can be found by name, also by other nodes
+        self.interface
+            .store_parameter(Arc::clone(&self.name), Arc::clone(&cell) as _)?;
 
-        // The change_tx is used to notify async subscribers of changes to the parameter value.
-        let (change_tx, _) = watch::channel(());
+        Ok(Declaration {
+            name: self.name,
+            map: Arc::downgrade(&self.interface.parameter_map),
+            cell,
+        })
+    }
 
-        builder.interface.store_parameter(
-            builder.name.clone(),
-            T::kind(),
-            DeclaredValue::Optional(value.clone()),
-            builder.options.into(),
-            type_erased_validate,
-            Some(change_tx.clone()),
+    /// Finds the values that the parameter was given before this declaration, converted to its
+    /// type. These are the override and the prior value, in that order.
+    ///
+    /// The override comes from whoever started the node. ROS 2 accepts parameter values on the
+    /// command line, as `--ros-args -p name:=value`, and in a YAML file that is passed with
+    /// `--params-file`. Launch files use the same arguments. rcl parses them, and
+    /// [`resolve_parameter_overrides`] collects the ones that are meant for this node when the
+    /// node is created. They have no effect until the parameter is declared, which happens here.
+    ///
+    /// The prior value was set while the node was already running, but before the parameter was
+    /// declared. That is possible with [`Parameters::set`] and, if the node allows undeclared
+    /// parameters, from another node through the `set_parameters` service, for example with
+    /// `ros2 param set`.
+    ///
+    /// Either one is `None` if it was never given or if the builder was told to ignore it. The
+    /// discriminator then chooses between these two and the default value.
+    fn available_values(&self) -> Result<(Option<T>, Option<T>), DeclarationError> {
+        // The value from the command line or a parameter file
+        let override_value = if self.ignore_override {
+            None
+        } else {
+            self.interface.override_map.get(&*self.name).cloned()
+        };
+
+        let override_value = self.convert_available(
+            override_value,
+            DeclarationError::OverrideValueTypeMismatch,
+            DeclarationError::InvalidOverrideValue,
+        )?;
+
+        // The value that was set before this declaration
+        let prior_value = self.interface.undeclared_value(&self.name)?;
+
+        let prior_value = self.convert_available(
+            prior_value,
+            DeclarationError::PriorValueTypeMismatch,
+            DeclarationError::InvalidPriorValue,
         );
-        Ok(OptionalParameter {
-            name: builder.name,
-            value,
-            ranges,
-            map: Arc::downgrade(&builder.interface.parameter_map),
-            change_tx,
-            validate: builder.validate,
-            _marker: Default::default(),
+
+        let prior_value = match prior_value {
+            Err(_) if self.discard_mismatching_prior_value => None,
+            converted => converted?,
+        };
+
+        Ok((override_value, prior_value))
+    }
+
+    /// Converts an override or a prior value to the type of the parameter, if there is one.
+    ///
+    /// It fails with `wrong_type` if the value has another ROS 2 type. If the ROS 2 type is right
+    /// but the type of the parameter refuses the value, it fails with `invalid` and the reason.
+    fn convert_available(
+        &self,
+        value: Option<ParameterValue>,
+        wrong_type: DeclarationError,
+        invalid: fn(String) -> DeclarationError,
+    ) -> Result<Option<T>, DeclarationError> {
+        let Some(value) = value else {
+            return Ok(None);
+        };
+
+        match self.conversion.convert(value) {
+            Ok(value) => Ok(Some(value)),
+            Err(ParameterValueError::Invalid(reason)) => Err(invalid(reason)),
+            // The only other way to fail is that the value has another ROS 2 type
+            Err(_) => Err(wrong_type),
+        }
+    }
+}
+
+/// The kind of handle that a declaration is for.
+///
+/// ROS 2 only knows whether a parameter is read-only. That a parameter can be without a value is
+/// specific to rclrs, and the parameter services report such a value as `PARAMETER_NOT_SET`.
+#[derive(Clone, Copy, PartialEq)]
+enum HandleKind {
+    /// Always has a value.
+    Mandatory,
+    /// May be without a value.
+    Optional,
+    /// Always has a value, which cannot be written to.
+    ReadOnly,
+}
+
+impl HandleKind {
+    /// Returns `true` if the handle is read-only
+    fn is_read_only(&self) -> bool {
+        *self == HandleKind::ReadOnly
+    }
+
+    /// Returns `true` if the handle is optional
+    fn is_optional(&self) -> bool {
+        *self == HandleKind::Optional
+    }
+}
+
+/// A parameter's entry in the parameter map, which is removed when this is dropped. From then on
+/// the parameter no longer exists for other nodes either.
+struct Declaration<T> {
+    name: Arc<str>,
+
+    /// The parameters of the node. Weak, because a handle may outlive the node it came from.
+    map: Weak<Mutex<ParameterMap>>,
+
+    /// The parameter itself, shared with the map.
+    cell: Arc<ParameterCell<T>>,
+}
+
+impl<T: Clone + Send + Sync + 'static> Declaration<T> {
+    /// A copy of the value of a parameter that cannot be unset.
+    fn value(&self) -> T {
+        self.cell
+            .get()
+            .expect("a mandatory or read-only parameter is declared with a value and never unset")
+    }
+}
+
+impl<T> Drop for Declaration<T> {
+    fn drop(&mut self) {
+        // The cell owns the user's callbacks. It is dropped after this, once the map is unlocked,
+        // so that they may own anything, including other parameters of the same node.
+        if let Some(map) = self.map.upgrade() {
+            map.lock().unwrap().storage.remove(&self.name);
+        }
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static, W> TryFrom<ParameterBuilder<'_, T, W>>
+    for OptionalParameter<T>
+{
+    type Error = DeclarationError;
+
+    fn try_from(builder: ParameterBuilder<T, W>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            declaration: builder.declare(HandleKind::Optional)?,
         })
     }
 }
@@ -347,86 +551,28 @@ impl<T: ParameterVariant> TryFrom<ParameterBuilder<'_, T>> for OptionalParameter
 /// A parameter that must have a value
 /// This struct has ownership of the declared parameter. Additional parameter declaration will fail
 /// while this struct exists and the parameter will be undeclared when it is dropped.
-pub struct MandatoryParameter<T: ParameterVariant> {
-    name: Arc<str>,
-    value: Arc<RwLock<ParameterValue>>,
-    ranges: ParameterRanges,
-    map: Weak<Mutex<ParameterMap>>,
-    change_tx: watch::Sender<()>,
-    validate: Option<TypedValidateCallback<T>>,
-    _marker: PhantomData<T>,
+pub struct MandatoryParameter<T> {
+    declaration: Declaration<T>,
 }
 
-impl<T: ParameterVariant + Debug> Debug for MandatoryParameter<T> {
+impl<T: Clone + Debug + Send + Sync + 'static> Debug for MandatoryParameter<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MandatoryParameter")
-            .field("name", &self.name)
-            .field("value", &self.get())
-            .field("range", &self.ranges)
+            .field("name", &self.declaration.name)
+            .field("value", &self.declaration.value())
+            .field("range", &self.declaration.cell.options().ranges)
             .finish()
     }
 }
 
-impl<T: ParameterVariant> Drop for MandatoryParameter<T> {
-    fn drop(&mut self) {
-        // Clear the entry from the parameter map
-        if let Some(map) = self.map.upgrade() {
-            let storage = &mut map.lock().unwrap().storage;
-            storage.remove(&self.name);
-        }
-    }
-}
-
-impl<T: ParameterVariant> TryFrom<ParameterBuilder<'_, T>> for MandatoryParameter<T> {
+impl<T: Clone + Send + Sync + 'static, W> TryFrom<ParameterBuilder<'_, T, W>>
+    for MandatoryParameter<T>
+{
     type Error = DeclarationError;
 
-    fn try_from(builder: ParameterBuilder<T>) -> Result<Self, Self::Error> {
-        let ranges = builder.options.ranges.clone().into();
-        let initial_value = builder.interface.get_declaration_initial_value::<T>(
-            &builder.name,
-            builder.default_value,
-            builder.ignore_override,
-            builder.discard_mismatching_prior_value,
-            builder.discriminator,
-            &ranges,
-        )?;
-        let Some(initial_value) = initial_value else {
-            return Err(DeclarationError::NoValueAvailable);
-        };
-
-        // Run the validate callback on the initial value
-        if let Some(validate) = &builder.validate {
-            validate(&initial_value).map_err(DeclarationError::InitialValueRejected)?;
-        }
-
-        // Create a type-erased validate callback that is stored in the parameter map and is used
-        // when the parameter is changed via service calls
-        let type_erased_validate = builder
-            .validate
-            .as_ref()
-            .map(|cb| wrap_validate_callback::<T>(Arc::clone(cb)));
-
-        let value = Arc::new(RwLock::new(initial_value.into()));
-
-        // The change_tx is used to notify async subscribers of changes to the parameter value.
-        let (change_tx, _) = watch::channel(());
-
-        builder.interface.store_parameter(
-            builder.name.clone(),
-            T::kind(),
-            DeclaredValue::Mandatory(value.clone()),
-            builder.options.into(),
-            type_erased_validate,
-            Some(change_tx.clone()),
-        );
-        Ok(MandatoryParameter {
-            name: builder.name,
-            value,
-            ranges,
-            map: Arc::downgrade(&builder.interface.parameter_map),
-            change_tx,
-            validate: builder.validate,
-            _marker: Default::default(),
+    fn try_from(builder: ParameterBuilder<T, W>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            declaration: builder.declare(HandleKind::Mandatory)?,
         })
     }
 }
@@ -434,142 +580,63 @@ impl<T: ParameterVariant> TryFrom<ParameterBuilder<'_, T>> for MandatoryParamete
 /// A parameter that might not have a value, represented by `Option<T>`.
 /// This struct has ownership of the declared parameter. Additional parameter declaration will fail
 /// while this struct exists and the parameter will be undeclared when it is dropped.
-pub struct OptionalParameter<T: ParameterVariant> {
-    name: Arc<str>,
-    value: Arc<RwLock<Option<ParameterValue>>>,
-    ranges: ParameterRanges,
-    map: Weak<Mutex<ParameterMap>>,
-    change_tx: watch::Sender<()>,
-    validate: Option<TypedValidateCallback<T>>,
-    _marker: PhantomData<T>,
+pub struct OptionalParameter<T> {
+    declaration: Declaration<T>,
 }
 
-impl<T: ParameterVariant + Debug> Debug for OptionalParameter<T> {
+impl<T: Clone + Debug + Send + Sync + 'static> Debug for OptionalParameter<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("OptionalParameter")
-            .field("name", &self.name)
-            .field("value", &self.get())
-            .field("range", &self.ranges)
+            .field("name", &self.declaration.name)
+            .field("value", &self.declaration.cell.get())
+            .field("range", &self.declaration.cell.options().ranges)
             .finish()
-    }
-}
-
-impl<T: ParameterVariant> Drop for OptionalParameter<T> {
-    fn drop(&mut self) {
-        // Clear the entry from the parameter map
-        if let Some(map) = self.map.upgrade() {
-            let storage = &mut map.lock().unwrap().storage;
-            storage.remove(&self.name);
-        }
     }
 }
 
 /// A parameter that must have a value and cannot be written to
 /// This struct has ownership of the declared parameter. Additional parameter declaration will fail
 /// while this struct exists and the parameter will be undeclared when it is dropped.
-pub struct ReadOnlyParameter<T: ParameterVariant> {
-    name: Arc<str>,
-    value: ParameterValue,
-    map: Weak<Mutex<ParameterMap>>,
-    _marker: PhantomData<T>,
+pub struct ReadOnlyParameter<T> {
+    declaration: Declaration<T>,
 }
 
-impl<T: ParameterVariant + Debug> Debug for ReadOnlyParameter<T> {
+impl<T: Clone + Debug + Send + Sync + 'static> Debug for ReadOnlyParameter<T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ReadOnlyParameter")
-            .field("name", &self.name)
-            .field("value", &self.value)
+            .field("name", &self.declaration.name)
+            .field("value", &self.declaration.value())
             .finish()
     }
 }
 
-impl<T: ParameterVariant> Drop for ReadOnlyParameter<T> {
-    fn drop(&mut self) {
-        // Clear the entry from the parameter map
-        if let Some(map) = self.map.upgrade() {
-            let storage = &mut map.lock().unwrap().storage;
-            storage.remove(&self.name);
-        }
-    }
-}
-
-impl<T: ParameterVariant> TryFrom<ParameterBuilder<'_, T>> for ReadOnlyParameter<T> {
+impl<T: Clone + Send + Sync + 'static, W> TryFrom<ParameterBuilder<'_, T, W>>
+    for ReadOnlyParameter<T>
+{
     type Error = DeclarationError;
 
-    fn try_from(builder: ParameterBuilder<T>) -> Result<Self, Self::Error> {
-        let ranges = builder.options.ranges.clone().into();
-        let initial_value = builder.interface.get_declaration_initial_value::<T>(
-            &builder.name,
-            builder.default_value,
-            builder.ignore_override,
-            builder.discard_mismatching_prior_value,
-            builder.discriminator,
-            &ranges,
-        )?;
-        let Some(initial_value) = initial_value else {
-            return Err(DeclarationError::NoValueAvailable);
-        };
-
-        // Run the validate callback on the initial value
-        // ReadOnly parameters can't change, so we don't store the validate callback like we do
-        // for the other parameter types
-        if let Some(validate) = &builder.validate {
-            validate(&initial_value).map_err(DeclarationError::InitialValueRejected)?;
-        }
-
-        let value = initial_value.into();
-        builder.interface.store_parameter(
-            builder.name.clone(),
-            T::kind(),
-            DeclaredValue::ReadOnly(value.clone()),
-            builder.options.into(),
-            None,
-            None,
-        );
-        Ok(ReadOnlyParameter {
-            name: builder.name,
-            value,
-            map: Arc::downgrade(&builder.interface.parameter_map),
-            _marker: Default::default(),
+    fn try_from(builder: ParameterBuilder<T, W>) -> Result<Self, Self::Error> {
+        Ok(Self {
+            declaration: builder.declare(HandleKind::ReadOnly)?,
         })
-    }
-}
-
-type ValidateCallback = Arc<dyn Fn(&ParameterValue) -> Result<(), String> + Send + Sync>;
-type OnChangeCallback = Arc<dyn Fn(Option<&ParameterValue>) + Send + Sync>;
-
-struct DeclaredStorage {
-    value: DeclaredValue,
-    kind: ParameterKind,
-    options: ParameterOptionsStorage,
-    validate: Option<ValidateCallback>,
-    on_change: Option<OnChangeCallback>,
-    change_tx: Option<watch::Sender<()>>,
-}
-
-impl Debug for DeclaredStorage {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DeclaredStorage")
-            .field("value", &self.value)
-            .field("kind", &self.kind)
-            .field("options", &self.options)
-            .field("validate", &self.validate.as_ref().map(|_| ".."))
-            .field("on_change", &self.on_change.as_ref().map(|_| ".."))
-            .field("change_tx", &"..")
-            .finish()
     }
 }
 
 #[derive(Debug)]
 enum ParameterStorage {
-    Declared(DeclaredStorage),
+    Declared(Arc<dyn DeclaredParameter>),
     Undeclared(ParameterValue),
 }
 
 impl ParameterStorage {
+    /// The ROS 2 type of the parameter, as one of the constants in the `ParameterType` message.
+    ///
+    /// The `describe_parameters` and `get_parameter_types` services report this to other nodes. A
+    /// declared parameter has the type that it was declared with, even while it is unset. Only a
+    /// dynamic parameter has the type of its current value, or `PARAMETER_NOT_SET` without one.
     pub(crate) fn to_parameter_type(&self) -> u8 {
         match self {
-            ParameterStorage::Declared(s) => match s.kind {
+            ParameterStorage::Declared(s) => match s.kind() {
                 ParameterKind::Bool => ParameterType::PARAMETER_BOOL,
                 ParameterKind::Integer => ParameterType::PARAMETER_INTEGER,
                 ParameterKind::Double => ParameterType::PARAMETER_DOUBLE,
@@ -579,164 +646,199 @@ impl ParameterStorage {
                 ParameterKind::IntegerArray => ParameterType::PARAMETER_INTEGER_ARRAY,
                 ParameterKind::DoubleArray => ParameterType::PARAMETER_DOUBLE_ARRAY,
                 ParameterKind::StringArray => ParameterType::PARAMETER_STRING_ARRAY,
-                ParameterKind::Dynamic => match &s.value {
-                    // Unwraps here are safe because None will only be returned if the RwLock is
-                    // poisoned, but it is only written in internal set(value) calls that have no
-                    // way to panic.
-                    DeclaredValue::Mandatory(v) => v.read().unwrap().rcl_parameter_type(),
-                    DeclaredValue::Optional(v) => v
-                        .read()
-                        .unwrap()
-                        .as_ref()
-                        .map(|v| v.rcl_parameter_type())
-                        .unwrap_or(ParameterType::PARAMETER_NOT_SET),
-                    DeclaredValue::ReadOnly(v) => v.rcl_parameter_type(),
-                },
+                ParameterKind::Dynamic => s
+                    .stored_value()
+                    .map(|v| v.rcl_parameter_type())
+                    .unwrap_or(ParameterType::PARAMETER_NOT_SET),
             },
             ParameterStorage::Undeclared(value) => value.rcl_parameter_type(),
         }
     }
+
+    /// The current value, or `None` for an optional parameter that is unset.
+    fn value(&self) -> Option<ParameterValue> {
+        match self {
+            ParameterStorage::Declared(parameter) => parameter.stored_value(),
+            ParameterStorage::Undeclared(value) => Some(value.clone()),
+        }
+    }
 }
 
+/// All parameters of a node by name.
+///
+/// A handle knows its own parameter. The map is for everything that starts from a name, which is
+/// [`Parameters`] and the parameter services. Those are ROS 2 services that a node offers under
+/// its own name, such as `/my_node/set_parameters`, so that other nodes and `ros2 param` can read
+/// and change its parameters.
 #[derive(Debug, Default)]
 pub(crate) struct ParameterMap {
     storage: BTreeMap<Arc<str>, ParameterStorage>,
+
+    /// Whether a write may create a parameter that nobody declared.
+    ///
+    /// By default a ROS 2 node only accepts values for parameters that it declared, so that a
+    /// mistake in a name is noticed. In rclrs this becomes `true` when the node calls
+    /// [`NodeState::use_undeclared_parameters`](crate::NodeState::use_undeclared_parameters).
     allow_undeclared: bool,
 }
 
 impl ParameterMap {
-    /// Validates the requested parameter setting and returns an error if the requested value is
-    /// not valid. Runs built-in checks (type, range, read-only) and then the custom validate
-    /// callback if one is registered.
-    fn validate_parameter_setting(
-        &self,
-        name: &str,
-        value: RmwParameterValue,
-    ) -> Result<ParameterValue, String> {
-        let Ok(value): Result<ParameterValue, _> = value.try_into() else {
-            return Err("Invalid parameter type".into());
-        };
-        match self.storage.get(name) {
-            Some(entry) => {
-                if let ParameterStorage::Declared(storage) = entry {
-                    if std::mem::discriminant(&storage.kind)
-                        == std::mem::discriminant(&value.kind())
-                        || matches!(storage.kind, ParameterKind::Dynamic)
-                    {
-                        if !storage.options.ranges.in_range(&value) {
-                            return Err("Parameter value is out of range".into());
-                        }
-                        if matches!(&storage.value, DeclaredValue::ReadOnly(_)) {
-                            return Err("Parameter is read only".into());
-                        }
-                        if let Some(validate) = &storage.validate {
-                            validate(&value)?;
-                        }
-                    } else {
-                        return Err(
-                            "Parameter set to different type and dynamic typing is disabled".into(),
-                        );
-                    }
-                }
-            }
-            None => {
-                if !self.allow_undeclared {
-                    return Err(
-                        "Parameter was not declared and undeclared parameters are not allowed"
-                            .into(),
-                    );
-                }
-            }
-        }
-        Ok(value)
-    }
-
-    /// Stores the requested parameter in the map and returns the on_change callback (if any).
-    /// The callback is returned rather than invoked here so that callers can invoke it
-    /// after releasing the map lock, avoiding deadlocks if the callback accesses the map.
-    fn store_parameter(
-        &mut self,
+    /// Writes one parameter and returns the notification to run afterwards.
+    ///
+    /// The map is unlocked while a declared parameter checks the value, since that runs user code.
+    /// Another thread may drop the parameter during the check. The value is then stored in a
+    /// parameter that nobody can find by name any more, which is harmless. The result is the same
+    /// as if the write had finished just before the drop.
+    fn write(
+        map: &Mutex<Self>,
         name: Arc<str>,
         value: ParameterValue,
-    ) -> Option<OnChangeCallback> {
-        match self.storage.entry(name) {
-            Entry::Occupied(mut entry) => match entry.get_mut() {
-                ParameterStorage::Declared(storage) => {
-                    let on_change = storage.on_change.clone();
-                    match &storage.value {
-                        DeclaredValue::Mandatory(p) => *p.write().unwrap() = value,
-                        DeclaredValue::Optional(p) => *p.write().unwrap() = Some(value),
-                        DeclaredValue::ReadOnly(_) => unreachable!(),
-                    }
-                    // Notify async subscribers
-                    if let Some(tx) = &storage.change_tx {
-                        let _ = tx.send(());
-                    }
-                    on_change
-                }
-                ParameterStorage::Undeclared(param) => {
-                    *param = value;
-                    None
-                }
-            },
-            Entry::Vacant(entry) => {
-                entry.insert(ParameterStorage::Undeclared(value));
-                None
+    ) -> Result<Notify, WriteError> {
+        // Find the parameter. An undeclared one has no rules to check, so it is stored right away.
+        let parameter = {
+            let mut map = map.lock().unwrap();
+            let Some(parameter) = map.target(&name)? else {
+                map.store_undeclared(name, value);
+                return Ok(Box::new(|| ()));
+            };
+
+            parameter
+        };
+
+        // The lock was released at the end of the block above, so the user's own check can use other
+        // parameters of the node here
+        let commit = parameter.check(value)?;
+
+        Ok(commit())
+    }
+
+    /// Writes either all of the parameters or none of them, and returns the notifications to run
+    /// afterwards.
+    ///
+    /// This is what the `set_parameters_atomically` service promises. It is meant for parameters
+    /// that only make sense together, such as the gains of a controller. The `set_parameters`
+    /// service can also carry several parameters, but sets each of them on its own.
+    ///
+    /// The map is unlocked while the values are checked, as in [`Self::write`]. If one of the
+    /// parameters is declared or dropped during the checks, nothing is written and this fails with
+    /// [`WriteError::ParametersChanged`].
+    fn write_all(
+        map: &Mutex<Self>,
+        values: Vec<(Arc<str>, ParameterValue)>,
+    ) -> Result<Vec<Notify>, WriteError> {
+        // Find the parameters, which fails if one of them may not be set at all
+        let targets = {
+            let map = map.lock().unwrap();
+            values
+                .iter()
+                .map(|(name, _)| map.target(name))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        // Check every value, without storing any of them yet. The lock was released at the end of
+        // the block above, so the user's own checks can use other parameters of the node here.
+        let commits = targets
+            .iter()
+            .zip(&values)
+            .map(|(target, (_, value))| {
+                let target = target.clone();
+                target.map(|it| it.check(value.clone())).transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+
+        // Lock the map again, now until every value is stored
+        let mut map = map.lock().unwrap();
+
+        // One of the parameters may have been declared or dropped while the map was unlocked.
+        // Storing the values now could set only some of them, or overwrite a new declaration.
+        let unchanged = targets
+            .iter()
+            .zip(&values)
+            .all(|(target, (name, _))| map.is_still(name, target));
+
+        if !unchanged {
+            return Err(WriteError::ParametersChanged);
+        }
+
+        // Every value was accepted, so none of these writes can fail
+        let mut notifications = Vec::new();
+        for (commit, (name, value)) in commits.into_iter().zip(values) {
+            match commit {
+                Some(commit) => notifications.push(commit()),
+                None => map.store_undeclared(name, value),
             }
         }
+
+        Ok(notifications)
     }
 
-    /// Clones the on_change callback Arc for the named parameter.
-    fn get_on_change_callback(&self, name: &str) -> Option<OnChangeCallback> {
-        if let Some(ParameterStorage::Declared(storage)) = self.storage.get(name) {
-            return storage.on_change.clone();
+    /// Finds the declared parameter that a write to `name` would go to, or `None` if it would set
+    /// an undeclared one. Fails if the name is not declared and the node does not allow that.
+    fn target(&self, name: &str) -> Result<Option<Arc<dyn DeclaredParameter>>, WriteError> {
+        match self.storage.get(name) {
+            Some(ParameterStorage::Declared(parameter)) => Ok(Some(Arc::clone(parameter))),
+            None if !self.allow_undeclared => Err(WriteError::NotDeclared),
+            Some(ParameterStorage::Undeclared(_)) | None => Ok(None),
         }
-        None
     }
 
-    /// Registers an on_change callback for the named parameter.
-    fn set_on_change_callback(&mut self, name: &str, cb: OnChangeCallback) {
-        if let Some(ParameterStorage::Declared(storage)) = self.storage.get_mut(name) {
-            storage.on_change = Some(cb);
+    /// Whether a write to `name` would still go to `target`, as returned by [`Self::target`].
+    ///
+    /// This compares the parameters themselves. One that was dropped and declared again has the same
+    /// name, but it is another parameter with a value of its own.
+    fn is_still(&self, name: &str, target: &Option<Arc<dyn DeclaredParameter>>) -> bool {
+        let current = match self.storage.get(name) {
+            Some(ParameterStorage::Declared(parameter)) => Some(parameter),
+            Some(ParameterStorage::Undeclared(_)) | None => None,
+        };
+
+        match (current, target) {
+            (Some(current), Some(target)) => Arc::ptr_eq(current, target),
+            // Still undeclared
+            (None, None) => true,
+            // Declared or dropped in the meantime
+            (Some(_), None) | (None, Some(_)) => false,
         }
+    }
+
+    /// Stores a value for a name that nobody declared. There is nothing to check it against, and a
+    /// later declaration of that name finds it as its prior value.
+    fn store_undeclared(&mut self, name: Arc<str>, value: ParameterValue) {
+        self.storage
+            .insert(name, ParameterStorage::Undeclared(value));
     }
 }
 
-impl<T: ParameterVariant> MandatoryParameter<T> {
+/// Why a write by name was refused.
+#[derive(Debug)]
+enum WriteError {
+    /// The name was never declared, and the node does not allow undeclared parameters.
+    NotDeclared,
+    /// The parameter does not accept the value.
+    Value(ParameterValueError),
+    /// A parameter was declared or dropped while the values of an atomic write were checked. None
+    /// of them was stored, so the caller can try again.
+    ParametersChanged,
+}
+
+impl From<ParameterValueError> for WriteError {
+    fn from(err: ParameterValueError) -> Self {
+        WriteError::Value(err)
+    }
+}
+
+impl<T: Clone + Send + Sync + 'static> MandatoryParameter<T> {
     /// Returns a clone of the most recent value of the parameter.
     pub fn get(&self) -> T {
-        self.value.read().unwrap().clone().try_into().ok().unwrap()
+        self.declaration.value()
     }
 
     /// Sets the parameter value.
+    /// Returns [`ParameterValueError::Invalid`] if the value would not convert back once stored.
     /// Returns [`ParameterValueError::OutOfRange`] if the value is out of the parameter's range.
     /// Returns [`ParameterValueError::ValidationFailed`] if the validate callback rejects the value.
     pub fn set<U: Into<T>>(&self, value: U) -> Result<(), ParameterValueError> {
-        let typed_value: T = value.into();
-        let value: ParameterValue = typed_value.clone().into();
-        if !self.ranges.in_range(&value) {
-            return Err(ParameterValueError::OutOfRange);
-        }
-        // Run validate callback
-        if let Some(validate) = &self.validate {
-            validate(&typed_value).map_err(ParameterValueError::ValidationFailed)?;
-        }
-        // Acquire map lock for write + on_change atomicity
-        let on_change = if let Some(map) = self.map.upgrade() {
-            let map = map.lock().unwrap();
-            *self.value.write().unwrap() = value.clone();
-            map.get_on_change_callback(&self.name)
-        } else {
-            *self.value.write().unwrap() = value.clone();
-            None
-        };
-        // Invoke on_change outside the map lock
-        if let Some(cb) = on_change {
-            cb(Some(&value));
-        }
-        // Notify async subscribers
-        let _ = self.change_tx.send(());
-        Ok(())
+        self.declaration.cell.set(value.into())
     }
 
     /// Registers a callback invoked after a parameter value is successfully changed.
@@ -744,20 +846,12 @@ impl<T: ParameterVariant> MandatoryParameter<T> {
     /// Replaces any previously registered on_change callback.
     /// Called for changes from both `param.set()` and service calls.
     pub fn on_change(&self, callback: impl Fn(&T) + Send + Sync + 'static) {
-        let Some(map) = self.map.upgrade() else {
-            return;
-        };
-        let type_erased: OnChangeCallback = Arc::new(move |opt_pv: Option<&ParameterValue>| {
-            // MandatoryParameter always has a value, so we always expect Some
-            if let Some(pv) = opt_pv {
-                let typed: T = pv.clone().try_into().ok()
-                    .expect("type mismatch in on_change callback wrapper — parameter type is fixed at declaration");
-                callback(&typed);
+        self.declaration.cell.set_on_change(Arc::new(move |value| {
+            // A mandatory parameter is never unset.
+            if let Some(value) = value {
+                callback(value);
             }
-        });
-        map.lock()
-            .unwrap()
-            .set_on_change_callback(&self.name, type_erased);
+        }));
     }
 
     /// Returns an async subscription that yields the new value each time
@@ -769,78 +863,40 @@ impl<T: ParameterVariant> MandatoryParameter<T> {
     ///
     /// Multiple subscriptions can be created from the same parameter.
     pub fn subscribe(&self) -> ParameterSubscription<T> {
-        let value = Arc::clone(&self.value);
+        let value = self.declaration.cell.shared_value();
         ParameterSubscription {
-            rx: self.change_tx.subscribe(),
-            get_value: Arc::new(move || value.read().unwrap().clone().try_into().ok().unwrap()),
+            rx: self.declaration.cell.subscribe(),
+            get_value: Arc::new(move || {
+                read(&value).expect("a mandatory parameter always has a value")
+            }),
         }
     }
 }
 
-impl<T: ParameterVariant> ReadOnlyParameter<T> {
+impl<T: Clone + Send + Sync + 'static> ReadOnlyParameter<T> {
     /// Returns a clone of the most recent value of the parameter.
     pub fn get(&self) -> T {
-        self.value.clone().try_into().ok().unwrap()
+        self.declaration.value()
     }
 }
 
-impl<T: ParameterVariant> OptionalParameter<T> {
+impl<T: Clone + Send + Sync + 'static> OptionalParameter<T> {
     /// Returns a clone of the most recent value of the parameter.
     pub fn get(&self) -> Option<T> {
-        self.value
-            .read()
-            .unwrap()
-            .clone()
-            .map(|p| p.try_into().ok().unwrap())
+        self.declaration.cell.get()
     }
 
     /// Assigns a value to the optional parameter, setting it to `Some(value)`.
+    /// Returns [`ParameterValueError::Invalid`] if the value would not convert back once stored.
     /// Returns [`ParameterValueError::OutOfRange`] if the value is out of the parameter's range.
     /// Returns [`ParameterValueError::ValidationFailed`] if the validate callback rejects the value.
     pub fn set<U: Into<T>>(&self, value: U) -> Result<(), ParameterValueError> {
-        let typed_value: T = value.into();
-        let value: ParameterValue = typed_value.clone().into();
-        if !self.ranges.in_range(&value) {
-            return Err(ParameterValueError::OutOfRange);
-        }
-        // Run typed validate callback directly — no type erasure round-trip
-        if let Some(validate) = &self.validate {
-            validate(&typed_value).map_err(ParameterValueError::ValidationFailed)?;
-        }
-        // Acquire map lock for write + on_change atomicity
-        let on_change = if let Some(map) = self.map.upgrade() {
-            let map = map.lock().unwrap();
-            *self.value.write().unwrap() = Some(value.clone());
-            map.get_on_change_callback(&self.name)
-        } else {
-            *self.value.write().unwrap() = Some(value.clone());
-            None
-        };
-        // Invoke on_change outside the map lock
-        if let Some(cb) = on_change {
-            cb(Some(&value));
-        }
-        // Notify async subscribers
-        let _ = self.change_tx.send(());
-        Ok(())
+        self.declaration.cell.set(value.into())
     }
 
     /// Unsets the optional parameter value to `None`.
     pub fn unset(&self) {
-        let on_change = if let Some(map) = self.map.upgrade() {
-            let map = map.lock().unwrap();
-            *self.value.write().unwrap() = None;
-            map.get_on_change_callback(&self.name)
-        } else {
-            *self.value.write().unwrap() = None;
-            None
-        };
-        // Invoke on_change outside the map lock
-        if let Some(cb) = on_change {
-            cb(None);
-        }
-        // Notify async subscribers
-        let _ = self.change_tx.send(());
+        self.declaration.cell.unset();
     }
 
     /// Registers a callback invoked after a parameter value is successfully changed.
@@ -848,22 +904,7 @@ impl<T: ParameterVariant> OptionalParameter<T> {
     /// Replaces any previously registered on_change callback.
     /// Called for changes from both `param.set()` / `param.unset()` and service calls.
     pub fn on_change(&self, callback: impl Fn(Option<&T>) + Send + Sync + 'static) {
-        let Some(map) = self.map.upgrade() else {
-            return;
-        };
-        let type_erased: OnChangeCallback = Arc::new(move |opt_pv: Option<&ParameterValue>| {
-            match opt_pv {
-                Some(pv) => {
-                    let typed: T = pv.clone().try_into().ok()
-                        .expect("type mismatch in on_change callback wrapper — parameter type is fixed at declaration");
-                    callback(Some(&typed));
-                }
-                None => callback(None),
-            }
-        });
-        map.lock()
-            .unwrap()
-            .set_on_change_callback(&self.name, type_erased);
+        self.declaration.cell.set_on_change(Arc::new(callback));
     }
 
     /// Returns an async subscription that yields the new value each time
@@ -875,16 +916,10 @@ impl<T: ParameterVariant> OptionalParameter<T> {
     ///
     /// Multiple subscriptions can be created from the same parameter.
     pub fn subscribe(&self) -> ParameterSubscription<Option<T>> {
-        let value = Arc::clone(&self.value);
+        let value = self.declaration.cell.shared_value();
         ParameterSubscription {
-            rx: self.change_tx.subscribe(),
-            get_value: Arc::new(move || {
-                value
-                    .read()
-                    .unwrap()
-                    .clone()
-                    .map(|p| p.try_into().ok().unwrap())
-            }),
+            rx: self.declaration.cell.subscribe(),
+            get_value: Arc::new(move || read(&value)),
         }
     }
 }
@@ -941,12 +976,17 @@ pub struct Parameters<'a> {
 }
 
 /// Describes errors that can be generated when trying to set a parameter's value.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum ParameterValueError {
     /// Parameter value was out of the parameter's range.
     OutOfRange,
     /// Parameter was stored in a static type and an operation on a different type was attempted.
     TypeMismatch,
+    /// The value had the right [`ParameterKind`] for this parameter but was not valid for the
+    /// Rust type it was declared with, e.g. an integer that does not fit the declared integer
+    /// type or a string that is not a known enum variant. ROS 2 has a single integer type and a
+    /// single string type, so it cannot refuse such a value itself.
+    Invalid(String),
     /// A write on a read-only parameter was attempted.
     ReadOnly,
     /// A custom validation callback rejected the value.
@@ -958,6 +998,10 @@ impl std::fmt::Display for ParameterValueError {
         match self {
             ParameterValueError::OutOfRange => write!(f, "parameter value was out of the parameter's range"),
             ParameterValueError::TypeMismatch => write!(f, "parameter was stored in a static type and an operation on a different type was attempted"),
+            // The reason is a whole sentence written by the type's own conversion, which reports
+            // this variant as its error. Callers that go on to add their own context, such as the
+            // parameter service, would repeat a prefix added here.
+            ParameterValueError::Invalid(reason) => write!(f, "{reason}"),
             ParameterValueError::ReadOnly => write!(f, "a write on a read-only parameter was attempted"),
             ParameterValueError::ValidationFailed(reason) => write!(f, "custom validation rejected the value: {reason}"),
         }
@@ -980,11 +1024,22 @@ pub enum DeclarationError {
     /// The value that the parameter was already set to has the wrong type. This error
     /// is bypassed when using [`ParameterBuilder::discard_mismatching_prior_value`].
     PriorValueTypeMismatch,
+    /// The override value, from the command line or a parameter file, has the right type for
+    /// ROS 2, but the type of the parameter refused it. Holds the reason. This error is bypassed
+    /// when using [`ParameterBuilder::ignore_override()`].
+    InvalidOverrideValue(String),
+    /// The value that the parameter was already set to has the right type for ROS 2, but the type
+    /// of the parameter refused it. Holds the reason. This error is bypassed when using
+    /// [`ParameterBuilder::discard_mismatching_prior_value`].
+    InvalidPriorValue(String),
     /// The initial value that was selected is out of range.
     InitialValueOutOfRange,
-    /// An invalid range was provided to a parameter declaration (i.e. lower bound > higher bound).
+    /// The range that was given to the declaration contains no value, because its lower bound is
+    /// above its upper bound, or it has a bound that is `NaN`, a step that is not positive or a
+    /// step without a lower bound to start from.
     InvalidRange,
-    /// The custom validation callback rejected the initial value during declaration.
+    /// The initial value was rejected, either by the custom validation callback or because it
+    /// would not convert back once stored.
     InitialValueRejected(String),
 }
 
@@ -1001,9 +1056,11 @@ impl std::fmt::Display for DeclarationError {
             DeclarationError::PriorValueTypeMismatch => {
                 write!(f, "the value that the parameter was already set to has the wrong type")
             },
+            DeclarationError::InvalidOverrideValue(reason) => write!(f, "the override value that was provided is not valid for this parameter: {reason}"),
+            DeclarationError::InvalidPriorValue(reason) => write!(f, "the value that the parameter was already set to is not valid for this parameter: {reason}"),
             DeclarationError::InitialValueOutOfRange => write!(f, "the initial value that was selected is out of range"),
-            DeclarationError::InvalidRange => write!(f, "an invalid range was provided to a parameter declaration (i.e. lower bound > higher bound)"),
-            DeclarationError::InitialValueRejected(reason) => write!(f, "the custom validation callback rejected the initial value: {reason}"),
+            DeclarationError::InvalidRange => write!(f, "an invalid range was provided to a parameter declaration (i.e. lower bound > higher bound, a bound that is NaN, or a step that is not positive or has no lower bound to start from)"),
+            DeclarationError::InitialValueRejected(reason) => write!(f, "the initial value was rejected: {reason}"),
         }
     }
 }
@@ -1015,18 +1072,26 @@ impl Parameters<'_> {
     ///
     /// Returns `Some(T)` if a parameter of the requested type exists, `None` otherwise.
     pub fn get<T: ParameterVariant>(&self, name: &str) -> Option<T> {
-        let storage = &self.interface.parameter_map.lock().unwrap().storage;
-        let storage = storage.get(name)?;
-        match storage {
-            ParameterStorage::Declared(storage) => match &storage.value {
-                DeclaredValue::Mandatory(p) => p.read().unwrap().clone().try_into().ok(),
-                DeclaredValue::Optional(p) => {
-                    p.read().unwrap().clone().and_then(|p| p.try_into().ok())
-                }
-                DeclaredValue::ReadOnly(p) => p.clone().try_into().ok(),
-            },
-            ParameterStorage::Undeclared(value) => value.clone().try_into().ok(),
-        }
+        self.get_with(name, &ParameterConversion::<T>::of_variant())
+    }
+
+    /// Tries to read a parameter, converting it with `conversion` rather than through the type.
+    ///
+    /// A parameter declared with a conversion of its own is reachable only this way, since its
+    /// type need not implement [`ParameterVariant`] at all. The conversion given here does not
+    /// have to be the one the parameter was declared with: this reads whatever is stored and
+    /// interprets it, which is the same freedom [`Self::get`] has over a type.
+    pub fn get_with<T: 'static, W>(
+        &self,
+        name: &str,
+        conversion: &ParameterConversion<T, W>,
+    ) -> Option<T> {
+        let value = {
+            let map = self.interface.parameter_map.lock().unwrap();
+            map.storage.get(name)?.value()?
+        };
+
+        conversion.from_value(value).ok()
     }
 
     /// Tries to set a parameter with the requested value.
@@ -1035,6 +1100,9 @@ impl Parameters<'_> {
     /// * `Ok(())` if setting was successful.
     /// * `Err(`[`ParameterValueError::TypeMismatch`]`)` if the type of the requested value is different
     ///   from the parameter's type.
+    /// * `Err(`[`ParameterValueError::Invalid`]`)` if the requested value shares its
+    ///   [`ParameterKind`] with the parameter's type but cannot be represented in it, e.g. a
+    ///   string that does not name a variant of the enum the parameter was declared as.
     /// * `Err(`[`ParameterValueError::OutOfRange`]`)` if the requested value is out of the parameter's
     ///   range.
     /// * `Err(`[`ParameterValueError::ReadOnly`]`)` if the parameter is read only.
@@ -1044,56 +1112,36 @@ impl Parameters<'_> {
         name: impl Into<Arc<str>>,
         value: T,
     ) -> Result<(), ParameterValueError> {
-        let mut map = self.interface.parameter_map.lock().unwrap();
-        let name: Arc<str> = name.into();
-        let mut on_change_info: Option<(OnChangeCallback, ParameterValue)> = None;
-        match map.storage.entry(name) {
-            Entry::Occupied(mut entry) => {
-                // If it's declared, we can only set if it's the same variant.
-                // Undeclared parameters are dynamic by default
-                match entry.get_mut() {
-                    ParameterStorage::Declared(param) => {
-                        if T::kind() == param.kind {
-                            let value = value.into();
-                            if !param.options.ranges.in_range(&value) {
-                                return Err(ParameterValueError::OutOfRange);
-                            }
-                            if let Some(validate) = &param.validate {
-                                validate(&value).map_err(ParameterValueError::ValidationFailed)?;
-                            }
-                            match &param.value {
-                                DeclaredValue::Mandatory(p) => *p.write().unwrap() = value.clone(),
-                                DeclaredValue::Optional(p) => {
-                                    *p.write().unwrap() = Some(value.clone())
-                                }
-                                DeclaredValue::ReadOnly(_) => {
-                                    return Err(ParameterValueError::ReadOnly);
-                                }
-                            }
-                            // Notify async subscribers
-                            if let Some(tx) = &param.change_tx {
-                                let _ = tx.send(());
-                            }
-                            on_change_info = param.on_change.clone().map(|cb| (cb, value));
-                        } else {
-                            return Err(ParameterValueError::TypeMismatch);
-                        }
-                    }
-                    ParameterStorage::Undeclared(param) => {
-                        *param = value.into();
-                    }
-                }
+        self.set_with(name, value, &ParameterConversion::<T>::of_variant())
+    }
+
+    /// Tries to set a parameter, converting the value with `conversion` rather than through the
+    /// type.
+    ///
+    /// The counterpart of [`Self::get_with`], and the only way to write a parameter whose type
+    /// does not implement [`ParameterVariant`].
+    pub fn set_with<T: 'static, W>(
+        &self,
+        name: impl Into<Arc<str>>,
+        value: T,
+        conversion: &ParameterConversion<T, W>,
+    ) -> Result<(), ParameterValueError> {
+        let value = conversion.to_value(&value);
+        let written = ParameterMap::write(&self.interface.parameter_map, name.into(), value);
+
+        match written {
+            Ok(notify) => {
+                notify();
+                Ok(())
             }
-            Entry::Vacant(entry) => {
-                entry.insert(ParameterStorage::Undeclared(value.into()));
+            Err(WriteError::Value(err)) => Err(err),
+            Err(WriteError::NotDeclared) => {
+                unreachable!("a node that hands out `Parameters` allows undeclared parameters")
+            }
+            Err(WriteError::ParametersChanged) => {
+                unreachable!("only an atomic write reports this")
             }
         }
-        // Release the map lock before invoking on_change
-        drop(map);
-        if let Some((cb, value)) = on_change_info {
-            cb(Some(&value));
-        }
-        Ok(())
     }
 }
 
@@ -1122,19 +1170,44 @@ impl ParameterInterface {
         })
     }
 
+    /// Starts the declaration of a parameter. The builder starts with the range that the type itself
+    /// asks for, which has no limits for most types.
     pub(crate) fn declare<'a, T: ParameterVariant + 'a>(
         &'a self,
         name: Arc<str>,
     ) -> ParameterBuilder<'a, T> {
+        self.declare_with(name, ParameterConversion::<T>::of_variant())
+    }
+
+    /// Starts the declaration of a parameter whose type is described by `conversion`. The range is the
+    /// one that the conversion comes with, until the builder is given another.
+    pub(crate) fn declare_with<T: Clone + Send + Sync + 'static, W>(
+        &self,
+        name: Arc<str>,
+        conversion: ParameterConversion<T, W>,
+    ) -> ParameterBuilder<'_, T, W> {
+        let conversion = conversion.erase();
+
+        // The default discriminator range-checks the prior value, which it can only do through
+        // the conversion, so it captures one rather than reaching for the type's own.
+        let for_discriminator = conversion.clone();
+
         ParameterBuilder {
             name,
             default_value: None,
             ignore_override: false,
             discard_mismatching_prior_value: false,
-            discriminator: Box::new(default_initial_value_discriminator::<T>),
-            options: Default::default(),
+            discriminator: Box::new(move |available| {
+                discriminate_by_preference(available, &for_discriminator)
+            }),
+            options: ParameterOptions {
+                ranges: conversion.ranges().clone(),
+                ..Default::default()
+            },
+            conversion,
             interface: self,
             validate: None,
+            stored: PhantomData,
         }
     }
 
@@ -1144,80 +1217,38 @@ impl ParameterInterface {
         Ok(())
     }
 
-    fn get_declaration_initial_value<'a, T: ParameterVariant + 'a>(
-        &self,
-        name: &str,
-        default_value: Option<T>,
-        ignore_override: bool,
-        discard_mismatching_prior: bool,
-        discriminator: DiscriminatorFunction<T>,
-        ranges: &ParameterRanges,
-    ) -> Result<Option<T>, DeclarationError> {
-        ranges.validate()?;
-        let override_value: Option<T> = if ignore_override {
-            None
-        } else if let Some(override_value) = self.override_map.get(name).cloned() {
-            Some(
-                override_value
-                    .try_into()
-                    .map_err(|_| DeclarationError::OverrideValueTypeMismatch)?,
-            )
-        } else {
-            None
-        };
-
-        let prior_value =
-            if let Some(prior_value) = self.parameter_map.lock().unwrap().storage.get(name) {
-                match prior_value {
-                    ParameterStorage::Declared(_) => return Err(DeclarationError::AlreadyDeclared),
-                    ParameterStorage::Undeclared(param) => match param.clone().try_into() {
-                        Ok(prior) => Some(prior),
-                        Err(_) => {
-                            if !discard_mismatching_prior {
-                                return Err(DeclarationError::PriorValueTypeMismatch);
-                            }
-                            None
-                        }
-                    },
-                }
-            } else {
-                None
-            };
-
-        let selection = discriminator(AvailableValues {
-            default_value,
-            override_value,
-            prior_value,
-            ranges,
-        });
-        if let Some(initial_value) = &selection {
-            if !ranges.in_range(&initial_value.clone().into()) {
-                return Err(DeclarationError::InitialValueOutOfRange);
-            }
+    /// The value a parameter was given before anyone declared it, see
+    /// [`ParameterBuilder::available_values`]. A name can only be declared once per node, so this
+    /// fails if it is already taken.
+    fn undeclared_value(&self, name: &str) -> Result<Option<ParameterValue>, DeclarationError> {
+        let map = self.parameter_map.lock().unwrap();
+        match map.storage.get(name) {
+            Some(ParameterStorage::Declared(_)) => Err(DeclarationError::AlreadyDeclared),
+            Some(ParameterStorage::Undeclared(value)) => Ok(Some(value.clone())),
+            None => Ok(None),
         }
-        Ok(selection)
     }
 
+    /// Adds a declared parameter to the map, where the parameter services and [`Parameters`] find
+    /// it by name. It replaces a value that was set before the declaration, but fails if the name
+    /// was declared in the meantime.
     fn store_parameter(
         &self,
         name: Arc<str>,
-        kind: ParameterKind,
-        value: DeclaredValue,
-        options: ParameterOptionsStorage,
-        validate: Option<ValidateCallback>,
-        change_tx: Option<watch::Sender<()>>,
-    ) {
-        self.parameter_map.lock().unwrap().storage.insert(
-            name,
-            ParameterStorage::Declared(DeclaredStorage {
-                options,
-                value,
-                kind,
-                validate,
-                on_change: None,
-                change_tx,
-            }),
-        );
+        parameter: Arc<dyn DeclaredParameter>,
+    ) -> Result<(), DeclarationError> {
+        let mut map = self.parameter_map.lock().unwrap();
+
+        // The declaration already checked that the name was free, but it has run user code since then
+        // without locking the map. That code or another thread may have declared the name.
+        if let Some(ParameterStorage::Declared(_)) = map.storage.get(&name) {
+            return Err(DeclarationError::AlreadyDeclared);
+        }
+
+        map.storage
+            .insert(name, ParameterStorage::Declared(parameter));
+
+        Ok(())
     }
 
     pub(crate) fn allow_undeclared(&self) {
@@ -1229,6 +1260,14 @@ impl ParameterInterface {
 mod tests {
     use super::*;
     use crate::*;
+    use ros_env::rcl_interfaces::msg::rmw::ParameterValue as RmwParameterValue;
+
+    fn test_node(name: &str) -> Node {
+        Context::default()
+            .create_basic_executor()
+            .create_node(name)
+            .unwrap()
+    }
 
     fn validate_multiple_of_5(value: &i64) -> Result<(), String> {
         if *value % 5 != 0 {
@@ -2230,5 +2269,694 @@ mod tests {
 
         param.set(75).unwrap();
         assert_eq!(sub.get(), 75);
+    }
+
+    /// A string-backed parameter type, of the kind a user can define today by implementing the
+    /// public `ParameterVariant` trait. Its conversion from `ParameterValue` is *partial*: a
+    /// value can be a `String`, and so pass any check based on `ParameterKind`, and still not
+    /// be a valid `Switch`.
+    #[derive(Clone, Debug, PartialEq)]
+    enum Switch {
+        On,
+        Off,
+    }
+
+    impl From<Switch> for ParameterValue {
+        fn from(value: Switch) -> Self {
+            ParameterValue::String(
+                match value {
+                    Switch::On => "on",
+                    Switch::Off => "off",
+                }
+                .into(),
+            )
+        }
+    }
+
+    impl TryFrom<ParameterValue> for Switch {
+        type Error = ParameterValueError;
+
+        fn try_from(value: ParameterValue) -> Result<Self, Self::Error> {
+            match value {
+                ParameterValue::String(s) => match s.as_ref() {
+                    "on" => Ok(Switch::On),
+                    "off" => Ok(Switch::Off),
+                    other => Err(ParameterValueError::Invalid(format!(
+                        "unknown Switch '{other}', expected one of: on, off"
+                    ))),
+                },
+                _ => Err(ParameterValueError::TypeMismatch),
+            }
+        }
+    }
+
+    impl ParameterVariant for Switch {
+        type Range = ();
+
+        fn kind() -> ParameterKind {
+            ParameterKind::String
+        }
+    }
+
+    fn rmw_string(value: &str) -> RmwParameterValue {
+        RmwParameterValue {
+            type_: ParameterType::PARAMETER_STRING,
+            string_value: value.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn test_service_path_rejects_value_of_right_kind_but_wrong_type() {
+        let node = test_node("test_service_path_rejects_value_of_right_kind_but_wrong_type");
+
+        let param: MandatoryParameter<Switch> = node
+            .declare_parameter("switch")
+            .default(Switch::On)
+            .mandatory()
+            .unwrap();
+
+        let set = |value| {
+            let map = &node.parameter_interface().parameter_map;
+            super::service::set_parameter(map, "switch".into(), value).map(|notify| notify())
+        };
+
+        // A valid value is accepted.
+        assert!(set(rmw_string("off")).is_ok());
+        assert_eq!(param.get(), Switch::Off);
+
+        // "banana" is a perfectly good string, so the parameter kind matches. It is not a
+        // Switch, though, and accepting it would make the next `get()` panic.
+        //
+        // Asserted in full because this string is what an operator sees come back from
+        // `ros2 param set`, and because the reason travels through a `Display` that used to
+        // prepend a duplicate of the context added here.
+        let err = set(rmw_string("banana")).unwrap_err();
+
+        assert_eq!(
+            err,
+            "Parameter value is not valid for this parameter's type: \
+             unknown Switch 'banana', expected one of: on, off"
+        );
+
+        // A genuine kind mismatch still reports as one.
+        let err = set(RmwParameterValue {
+            type_: ParameterType::PARAMETER_INTEGER,
+            integer_value: 42,
+            ..Default::default()
+        })
+        .unwrap_err();
+
+        assert!(err.contains("different type"), "unexpected reason: {err}");
+
+        // Neither was applied, and reading the parameter still works.
+        assert_eq!(param.get(), Switch::Off);
+    }
+
+    #[test]
+    fn test_undeclared_set_rejects_value_of_right_kind_but_wrong_type() {
+        let node = test_node("test_undeclared_set_rejects_value_of_right_kind_but_wrong_type");
+
+        let param: MandatoryParameter<Switch> = node
+            .declare_parameter("switch")
+            .default(Switch::On)
+            .mandatory()
+            .unwrap();
+
+        // `Parameters::set` only requires the value's kind to match the parameter's, so this
+        // `Arc<str>` is accepted as far as the kind check goes even though the parameter was
+        // declared as a `Switch`.
+        let err = node
+            .use_undeclared_parameters()
+            .set::<Arc<str>>("switch", "banana".into())
+            .unwrap_err();
+
+        assert!(
+            matches!(err, ParameterValueError::Invalid(_)),
+            "expected Invalid, got {err:?}"
+        );
+
+        // The reason reaches the caller once, not wrapped in a restatement of itself.
+        assert_eq!(
+            err.to_string(),
+            "unknown Switch 'banana', expected one of: on, off"
+        );
+
+        assert_eq!(param.get(), Switch::On);
+
+        // A value that is valid for the declared type goes through.
+        node.use_undeclared_parameters()
+            .set::<Arc<str>>("switch", "off".into())
+            .unwrap();
+
+        assert_eq!(param.get(), Switch::Off);
+    }
+
+    /// A callback may use the node's parameters, so none may run with the map locked.
+    #[test]
+    fn test_validate_may_read_another_parameter() {
+        let node = test_node("test_validate_may_read_another_parameter");
+
+        let _limit = node
+            .declare_parameter::<i64>("limit")
+            .default(5)
+            .mandatory()
+            .unwrap();
+
+        let inner = Arc::downgrade(&node);
+
+        let _speed = node
+            .declare_parameter::<i64>("speed")
+            .default(1)
+            .validate(move |v| {
+                let limit = inner
+                    .upgrade()
+                    .and_then(|node| node.use_undeclared_parameters().get::<i64>("limit"))
+                    .unwrap_or(0);
+
+                if *v <= limit {
+                    Ok(())
+                } else {
+                    Err(format!("above {limit}"))
+                }
+            })
+            .mandatory()
+            .unwrap();
+
+        let all = node.use_undeclared_parameters();
+        assert!(all.set("speed", 4i64).is_ok());
+        assert!(all.set("speed", 9i64).is_err());
+    }
+
+    #[test]
+    fn test_read_only_is_reported_before_the_range() {
+        let node = test_node("test_read_only_is_reported_before_the_range");
+
+        let _x = node
+            .declare_parameter::<i64>("x")
+            .default(1)
+            .range(ParameterRange {
+                lower: Some(0),
+                upper: Some(5),
+                step: None,
+            })
+            .read_only()
+            .unwrap();
+
+        assert!(matches!(
+            node.use_undeclared_parameters().set("x", 9i64),
+            Err(ParameterValueError::ReadOnly)
+        ));
+    }
+
+    #[test]
+    fn test_a_read_only_parameter_validates_once_and_drops_the_callback() {
+        let node = test_node("test_a_read_only_parameter_validates_once_and_drops_the_callback");
+
+        let declare = |default: i64| {
+            let owned = Arc::new(());
+            let still_owned = Arc::downgrade(&owned);
+
+            let result = node
+                .declare_parameter::<i64>("x")
+                .default(default)
+                .validate(move |value| {
+                    let _ = &owned;
+                    validate_multiple_of_5(value)
+                })
+                .read_only();
+
+            (result, still_owned)
+        };
+
+        // The callback also checks the initial value
+        let (result, _) = declare(3);
+
+        assert!(matches!(
+            result.err(),
+            Some(DeclarationError::InitialValueRejected(_))
+        ));
+
+        // No later value can arrive, so what the callback owned is gone
+        let (result, still_owned) = declare(5);
+        assert_eq!(result.as_ref().unwrap().get(), 5);
+        assert!(still_owned.upgrade().is_none());
+    }
+
+    /// A callback is told about the values stored after it was registered, and not about one that
+    /// was already readable by then.
+    #[test]
+    fn test_a_new_callback_does_not_see_an_earlier_write() {
+        let node = test_node("test_a_new_callback_does_not_see_an_earlier_write");
+
+        let x = node
+            .declare_parameter::<i64>("x")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        let write = |value| {
+            ParameterMap::write(
+                &node.parameter_interface().parameter_map,
+                "x".into(),
+                ParameterValue::Integer(value),
+            )
+            .unwrap()
+        };
+
+        // The value is stored, but its notification has not run yet
+        let notify = write(2);
+        assert_eq!(x.get(), 2);
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let inner_seen = Arc::clone(&seen);
+        x.on_change(move |value| inner_seen.lock().unwrap().push(*value));
+
+        notify();
+        assert!(seen.lock().unwrap().is_empty());
+
+        write(3)();
+        assert_eq!(*seen.lock().unwrap(), [3]);
+    }
+
+    #[test]
+    fn test_a_dynamic_parameter_accepts_a_typed_value() {
+        let node = test_node("test_a_dynamic_parameter_accepts_a_typed_value");
+
+        let x = node
+            .declare_parameter::<ParameterValue>("x")
+            .default(ParameterValue::Integer(1))
+            .mandatory()
+            .unwrap();
+
+        node.use_undeclared_parameters().set("x", 2.5f64).unwrap();
+        assert_eq!(x.get(), ParameterValue::Double(2.5));
+    }
+
+    /// A subscription ends with its parameter, so it must not keep the parameter alive.
+    #[test]
+    fn test_a_subscription_does_not_keep_the_parameter_alive() {
+        let node = test_node("test_a_subscription_does_not_keep_the_parameter_alive");
+
+        let x = node
+            .declare_parameter::<i64>("x")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        let subscription = x.subscribe();
+        drop(x);
+
+        assert!(subscription.rx.has_changed().is_err());
+        assert_eq!(subscription.get(), 1);
+    }
+
+    /// Checks run user code with the map unlocked, so a parameter can be declared anew between
+    /// its check and the write. Its value would then go to the old one, and only `b` would be set.
+    #[test]
+    fn test_an_atomic_write_notices_a_new_declaration() {
+        let node = test_node("test_an_atomic_write_notices_a_new_declaration");
+
+        let a = node
+            .declare_parameter::<i64>("a")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        let a = Arc::new(Mutex::new(Some(a)));
+        let (inner_node, inner_a) = (Arc::downgrade(&node), Arc::clone(&a));
+
+        // Checking `b` replaces `a` by a new parameter
+        let b = node
+            .declare_parameter::<i64>("b")
+            .default(0)
+            .validate(move |value| {
+                if *value != 0 {
+                    let mut a = inner_a.lock().unwrap();
+                    *a = None;
+                    *a = inner_node.upgrade().map(|node| {
+                        node.declare_parameter::<i64>("a")
+                            .default(2)
+                            .mandatory()
+                            .unwrap()
+                    });
+                }
+
+                Ok(())
+            })
+            .mandatory()
+            .unwrap();
+
+        let written = ParameterMap::write_all(
+            &node.parameter_interface().parameter_map,
+            vec![
+                ("a".into(), ParameterValue::Integer(7)),
+                ("b".into(), ParameterValue::Integer(1)),
+            ],
+        );
+
+        assert!(matches!(written.err(), Some(WriteError::ParametersChanged)));
+
+        assert_eq!(a.lock().unwrap().as_ref().unwrap().get(), 2);
+        assert_eq!(b.get(), 0);
+    }
+
+    #[test]
+    fn test_an_atomic_write_notices_a_dropped_parameter() {
+        let node = test_node("test_an_atomic_write_notices_a_dropped_parameter");
+
+        let a = node
+            .declare_parameter::<i64>("a")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        let a = Mutex::new(Some(a));
+
+        // Checking `b` drops `a`
+        let b = node
+            .declare_parameter::<i64>("b")
+            .default(0)
+            .validate(move |value| {
+                if *value != 0 {
+                    *a.lock().unwrap() = None;
+                }
+
+                Ok(())
+            })
+            .mandatory()
+            .unwrap();
+
+        let written = ParameterMap::write_all(
+            &node.parameter_interface().parameter_map,
+            vec![
+                ("a".into(), ParameterValue::Integer(2)),
+                ("b".into(), ParameterValue::Integer(1)),
+            ],
+        );
+
+        assert!(matches!(written.err(), Some(WriteError::ParametersChanged)));
+        assert_eq!(b.get(), 0);
+    }
+
+    #[test]
+    fn test_an_atomic_write_notices_a_declaration_of_an_undeclared_name() {
+        let node = test_node("test_an_atomic_write_notices_a_declaration_of_an_undeclared_name");
+        node.use_undeclared_parameters();
+
+        let a = Arc::new(Mutex::new(None));
+        let (inner_node, inner_a) = (Arc::downgrade(&node), Arc::clone(&a));
+
+        // Checking `b` declares `a`, which was undeclared until then
+        let b = node
+            .declare_parameter::<i64>("b")
+            .default(0)
+            .validate(move |value| {
+                if *value != 0 {
+                    *inner_a.lock().unwrap() = inner_node.upgrade().map(|node| {
+                        node.declare_parameter::<i64>("a")
+                            .default(2)
+                            .mandatory()
+                            .unwrap()
+                    });
+                }
+
+                Ok(())
+            })
+            .mandatory()
+            .unwrap();
+
+        let written = ParameterMap::write_all(
+            &node.parameter_interface().parameter_map,
+            vec![
+                ("a".into(), ParameterValue::Integer(7)),
+                ("b".into(), ParameterValue::Integer(1)),
+            ],
+        );
+
+        assert!(matches!(written.err(), Some(WriteError::ParametersChanged)));
+
+        assert_eq!(a.lock().unwrap().as_ref().unwrap().get(), 2);
+        assert_eq!(b.get(), 0);
+    }
+
+    #[test]
+    fn test_a_declaration_notices_one_made_by_its_discriminator() {
+        let node = test_node("test_a_declaration_notices_one_made_by_its_discriminator");
+        let mut first = None;
+
+        let second = node
+            .declare_parameter::<i64>("x")
+            .discriminate(|_| {
+                first = node
+                    .declare_parameter::<i64>("x")
+                    .default(1)
+                    .mandatory()
+                    .ok();
+
+                Some(2)
+            })
+            .mandatory();
+
+        assert_eq!(second.err(), Some(DeclarationError::AlreadyDeclared));
+
+        // The first declaration is untouched and still reachable by name.
+        let first = first.unwrap();
+        node.use_undeclared_parameters().set("x", 3i64).unwrap();
+        assert_eq!(first.get(), 3);
+    }
+
+    #[test]
+    fn test_the_last_of_two_atomic_writes_to_one_parameter_wins() {
+        let node = test_node("test_the_last_of_two_atomic_writes_to_one_parameter_wins");
+
+        let x = node
+            .declare_parameter::<i64>("x")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        let written = ParameterMap::write_all(
+            &node.parameter_interface().parameter_map,
+            vec![
+                ("x".into(), ParameterValue::Integer(2)),
+                ("x".into(), ParameterValue::Integer(3)),
+            ],
+        );
+
+        assert_eq!(written.unwrap().len(), 2);
+        assert_eq!(x.get(), 3);
+    }
+
+    /// Dropping a parameter drops its callbacks, and with them whatever they own. That must not
+    /// happen while the map is locked, since another parameter needs the same lock to go away.
+    #[test]
+    fn test_a_callback_may_own_another_parameter() {
+        let node = test_node("test_a_callback_may_own_another_parameter");
+
+        let owned = node
+            .declare_parameter::<i64>("owned")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        let owner = node
+            .declare_parameter::<i64>("owner")
+            .default(1)
+            .mandatory()
+            .unwrap();
+
+        owner.on_change(move |value| owned.set(*value).unwrap());
+        owner.set(4).unwrap();
+
+        let all = node.use_undeclared_parameters();
+        assert_eq!(all.get::<i64>("owned"), Some(4));
+
+        // Dropping the owner drops the callback, and with it the other parameter
+        drop(owner);
+        assert_eq!(all.get::<i64>("owned"), None);
+    }
+
+    /// A type that is limited to a range wherever it is used.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Percentage(i64);
+
+    impl From<Percentage> for ParameterValue {
+        fn from(value: Percentage) -> Self {
+            ParameterValue::Integer(value.0)
+        }
+    }
+
+    impl TryFrom<ParameterValue> for Percentage {
+        type Error = ParameterValueError;
+
+        fn try_from(value: ParameterValue) -> Result<Self, Self::Error> {
+            i64::try_from(value).map(Percentage)
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct PercentageRange;
+
+    impl From<PercentageRange> for ParameterRanges {
+        fn from(_: PercentageRange) -> Self {
+            ParameterRange {
+                lower: Some(0),
+                upper: Some(100),
+                step: None,
+            }
+            .into()
+        }
+    }
+
+    impl ParameterVariant for Percentage {
+        type Range = PercentageRange;
+
+        fn kind() -> ParameterKind {
+            ParameterKind::Integer
+        }
+    }
+
+    #[test]
+    fn test_the_default_range_of_a_type_applies() {
+        let node = test_node("test_the_default_range_of_a_type_applies");
+
+        let result = node
+            .declare_parameter("too_much")
+            .default(Percentage(150))
+            .mandatory();
+
+        assert_eq!(result.err(), Some(DeclarationError::InitialValueOutOfRange));
+
+        let share = node
+            .declare_parameter("share")
+            .default(Percentage(50))
+            .mandatory()
+            .unwrap();
+
+        assert!(matches!(
+            share.set(Percentage(150)),
+            Err(ParameterValueError::OutOfRange)
+        ));
+    }
+
+    /// A value of the right kind that the type refuses is reported with the reason, since "wrong
+    /// type" says nothing about what to change in the parameter file.
+    #[test]
+    fn test_a_refused_override_or_prior_value_says_why() {
+        let node = Context::new(
+            ["--ros-args", "-p", "from_file:=banana", "-p", "number:=3"].map(String::from),
+            InitOptions::default(),
+        )
+        .unwrap()
+        .create_basic_executor()
+        .create_node(&format!("param_test_node_{}", line!()))
+        .unwrap();
+
+        let declare = |name: &str| node.declare_parameter(name).default(Switch::On);
+
+        // An override of the right ROS 2 type that is not a `Switch`
+        let err = declare("from_file").mandatory().err();
+
+        let Some(DeclarationError::InvalidOverrideValue(reason)) = err else {
+            panic!("unexpected result: {err:?}");
+        };
+
+        assert!(reason.contains("banana"), "unexpected reason: {reason}");
+
+        // An override of another ROS 2 type
+        assert_eq!(
+            declare("number").mandatory().err(),
+            Some(DeclarationError::OverrideValueTypeMismatch)
+        );
+
+        let ignored = declare("from_file").ignore_override().mandatory().unwrap();
+        assert_eq!(ignored.get(), Switch::On);
+
+        // The same for a value that was set before the declaration
+        node.use_undeclared_parameters()
+            .set("prior", Arc::<str>::from("banana"))
+            .unwrap();
+
+        let err = declare("prior").mandatory().err();
+
+        let Some(DeclarationError::InvalidPriorValue(reason)) = err else {
+            panic!("unexpected result: {err:?}");
+        };
+
+        assert!(reason.contains("banana"), "unexpected reason: {reason}");
+
+        let discarded = declare("prior")
+            .discard_mismatching_prior_value()
+            .mandatory()
+            .unwrap();
+
+        assert_eq!(discarded.get(), Switch::On);
+    }
+
+    /// A type with values that it can be created with but does not accept back.
+    #[derive(Clone, Debug, PartialEq)]
+    struct Port(i64);
+
+    impl From<Port> for ParameterValue {
+        fn from(value: Port) -> Self {
+            ParameterValue::Integer(value.0)
+        }
+    }
+
+    impl TryFrom<ParameterValue> for Port {
+        type Error = ParameterValueError;
+
+        fn try_from(value: ParameterValue) -> Result<Self, Self::Error> {
+            let port = i64::try_from(value)?;
+            u16::try_from(port)
+                .map(|_| Port(port))
+                .map_err(|_| ParameterValueError::Invalid(format!("{port} is not a port")))
+        }
+    }
+
+    impl ParameterVariant for Port {
+        type Range = ();
+
+        fn kind() -> ParameterKind {
+            ParameterKind::Integer
+        }
+    }
+
+    /// Whatever is accepted has to be readable afterwards.
+    #[test]
+    fn test_a_value_that_would_not_read_back_is_refused() {
+        let node = test_node("test_a_value_that_would_not_read_back_is_refused");
+
+        let port = node
+            .declare_parameter("port")
+            .default(Port(80))
+            .mandatory()
+            .unwrap();
+
+        assert!(matches!(
+            port.set(Port(70000)),
+            Err(ParameterValueError::Invalid(_))
+        ));
+
+        assert_eq!(port.get(), Port(80));
+
+        let optional = node
+            .declare_parameter::<Port>("optional")
+            .optional()
+            .unwrap();
+
+        assert!(optional.set(Port(70000)).is_err());
+        assert_eq!(optional.get(), None);
+
+        let result = node
+            .declare_parameter("default")
+            .default(Port(70000))
+            .mandatory();
+
+        assert!(matches!(
+            result.err(),
+            Some(DeclarationError::InitialValueRejected(_))
+        ));
     }
 }
