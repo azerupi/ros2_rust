@@ -780,4 +780,43 @@ mod tests {
             assert_eq!(order, Ok(expected));
         }
     }
+
+    /// Clients never get feedback after the result, because the publisher rejects it.
+    #[test]
+    fn feedback_is_rejected_after_the_goal_ended() {
+        use std::sync::mpsc;
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("late_feedback").unwrap();
+        let (sender, results) = mpsc::channel();
+        let _server = node
+            .create_action_server("late_feedback", move |goal: RequestedGoal<Fibonacci>| {
+                let sender = sender.clone();
+                async move {
+                    let BeginAcceptedGoal::Execute(goal) = goal.accept().begin() else {
+                        unreachable!("nobody cancels the goal");
+                    };
+                    let publisher = goal.feedback_publisher();
+                    let publish = || publisher.publish(Fibonacci_Feedback::default()).is_ok();
+
+                    let before = publish();
+                    let ended = goal.succeeded_with(Fibonacci_Result::default());
+                    let _ = sender.send((before, publish()));
+
+                    ended
+                }
+            })
+            .unwrap();
+        let client = node
+            .create_action_client::<Fibonacci>("late_feedback")
+            .unwrap();
+
+        let goal = client.request_goal(Fibonacci_Goal { order: 1 });
+        let done = executor.commands().run(async move {
+            goal.await.unwrap().result.await;
+        });
+        let options = SpinOptions::new().timeout(Duration::from_secs(10));
+        assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
+        assert_eq!(results.try_recv(), Ok((true, false)));
+    }
 }
