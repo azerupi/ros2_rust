@@ -304,7 +304,7 @@ pub enum Op {
     },
 }
 
-/// Operations that run into known bugs, so they are off unless asked for.
+/// Operations that can be turned off, because their bugs would hide others.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Features {
     pub clock: bool,

@@ -1,0 +1,1 @@
+{"threads": [["NewExecutor", {"NewNode": {"commands": 0, "name": 0}}, {"NewTimer": {"node": 0, "flavor": 0, "us": 1000, "clock": null, "script": {"ops": ["Panic"], "owns": null}}}, {"SpinAsync": {"executor": 0, "ms": 13}}]], "teardown": 182750195792401, "parallel_teardown": true, "delay": [0, 1]}
