@@ -49,7 +49,7 @@ use crate::{
     ParameterVariant, Parameters, Promise, Publisher, PublisherOptions, PublisherState, RclrsError,
     RequestedGoal, Service, ServiceOptions, ServiceState, Subscription, SubscriptionOptions,
     SubscriptionState, TerminatedGoal, TimeSource, Timer, TimerState, ToLogParams, Worker,
-    WorkerOptions, WorkerState, ENTITY_LIFECYCLE_MUTEX,
+    WorkerOptions, WorkerState,
 };
 
 /// A processing unit that can communicate with other nodes. See the API of
@@ -127,7 +127,9 @@ pub struct NodeState {
 ///
 /// [1]: <https://doc.rust-lang.org/reference/destructors.html>
 pub(crate) struct NodeHandle {
-    pub(crate) rcl_node: Mutex<rcl_node_t>,
+    /// Shared with the list of live nodes in [`process_exit`], which finalizes
+    /// the node if the process exits while it is still alive.
+    pub(crate) rcl_node: Arc<Mutex<rcl_node_t>>,
     pub(crate) context_handle: Arc<ContextHandle>,
     /// In the humble distro, rcl is sensitive to the address of the rcl_node_t
     /// object being moved (this issue seems to be gone in jazzy), so we need
@@ -144,7 +146,7 @@ pub(crate) struct NodeHandle {
     /// If true, we need to call rcl_logging_rosout_fini_publisher_for_node
     /// when dropping the NodeHandle.
     #[cfg(not(ros_distro = "humble"))]
-    pub(crate) rosout_initialized: AtomicBool,
+    pub(crate) rosout_initialized: Arc<AtomicBool>,
 }
 
 impl Drop for NodeHandle {
@@ -160,26 +162,9 @@ impl Drop for NodeHandle {
             return;
         };
 
-        let _context_lock = self.context_handle.rcl_context.lock().unwrap();
-        let mut rcl_node = self.rcl_node.lock().unwrap();
-        let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
-
-        // SAFETY: The entity lifecycle mutex is locked to protect against the risk of
-        // global variables in the rmw implementation being unsafely modified during cleanup.
-        // The rosout publisher must be finalized before the node is finalized.
-        // Note: On Humble, rosout is managed automatically by rcl, so we only need to
-        // explicitly finalize it on newer distros.
-        #[cfg(not(ros_distro = "humble"))]
-        if self
-            .rosout_initialized
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            unsafe { rcl_logging_rosout_fini_publisher_for_node(&mut *rcl_node) };
+        if let Some(live_node) = process_exit::take_live_node(&self.rcl_node) {
+            live_node.finalize();
         }
-
-        // SAFETY: The entity lifecycle mutex is locked to protect against the risk of
-        // global variables in the rmw implementation being unsafely modified during cleanup.
-        unsafe { rcl_node_fini(&mut *rcl_node) };
     }
 }
 
