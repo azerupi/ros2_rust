@@ -1,0 +1,20 @@
+[package]
+name = "rcl_checker"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "LD_PRELOAD library that checks how a process uses the rcl API"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# Needed for dlsym, atexit and gettid
+libc = "0.2"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+# Not part of the rclrs workspace, this is a development tool.
+[workspace]

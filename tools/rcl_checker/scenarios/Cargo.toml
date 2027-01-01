@@ -1,0 +1,12 @@
+[package]
+name = "rcl_checker_scenarios"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Small programs that trigger known bugs, to test the checker"
+
+[dependencies]
+rclrs = { path = "../../../rclrs" }
+ros-env = "0.3"
+
+[workspace]
