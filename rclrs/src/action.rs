@@ -748,4 +748,49 @@ mod tests {
             assert_eq!(result, Ok(vec![expected]));
         }
     }
+
+    #[test]
+    fn a_goal_callback_can_wait_while_a_receiver_becomes_a_server() {
+        use std::sync::{mpsc, Mutex};
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("receiver_into_server").unwrap();
+        let receiver = node
+            .create_goal_receiver::<Fibonacci>("receiver_into_server")
+            .unwrap();
+        let client = node
+            .create_action_client::<Fibonacci>("receiver_into_server")
+            .unwrap();
+        let (sender, handled) = mpsc::channel();
+
+        // Use another thread, so that a deadlock fails the test instead of blocking it.
+        std::thread::spawn(move || {
+            let ready = client.notify_on_server_ready();
+            executor.spin(SpinOptions::new().until_promise_resolved(ready));
+
+            let _first = client.request_goal(Fibonacci_Goal { order: 1 });
+            while receiver.is_empty() {
+                executor.spin(SpinOptions::spin_once().timeout(Duration::from_millis(10)));
+            }
+
+            // The callback for the first goal only returns after the executor handled the request
+            // for the second one.
+            let first_call = Mutex::new(Some((executor, client)));
+            let _server = receiver.into_action_server(move |goal: RequestedGoal<Fibonacci>| {
+                let _ = sender.send(goal.goal().order);
+
+                if let Some((mut executor, client)) = first_call.lock().unwrap().take() {
+                    let _second = client.request_goal(Fibonacci_Goal { order: 2 });
+                    executor.spin(SpinOptions::new().timeout(Duration::from_millis(500)));
+                }
+
+                async move { goal.reject() }
+            });
+        });
+
+        for expected in [1, 2] {
+            let order = handled.recv_timeout(Duration::from_secs(10));
+            assert_eq!(order, Ok(expected));
+        }
+    }
 }

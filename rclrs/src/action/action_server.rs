@@ -356,18 +356,23 @@ impl<A: Action> ActionServerState<A> {
             },
         );
 
-        let mut dispatch = self.board.lock_dispatch();
+        loop {
+            // New goals are also sent while this is locked. So once the receiver is empty there
+            // can be no more goals in it, and switching to the callback keeps them all in order.
+            let mut dispatch = self.board.lock_dispatch();
 
-        // The dispatch sender is blocked by the mutex, so once we finish draining
-        // the current values in the receiver, there will never be any more values.
-        // By the time we unlock the dispatch mutex, the sender will be dropped,
-        // replaced by the callback.
-        while let Ok(requested_goal) = receiver.try_recv() {
+            let Ok(requested_goal) = receiver.try_recv() else {
+                *dispatch = GoalDispatch::Callback(Arc::new(CallbackSlot::new(callback)));
+                return;
+            };
+
+            // Release the dispatch before this, because the callback may wait for something that
+            // the executor has to do. Goals that arrive in the meantime go to the receiver.
+            drop(dispatch);
+
             let f = (*callback)(requested_goal);
             drop(self.board.node.commands().run(f));
         }
-
-        *dispatch = GoalDispatch::Callback(Arc::new(CallbackSlot::new(callback)));
     }
 }
 
@@ -396,8 +401,7 @@ impl<A: Action> ActionServerGoalBoard<A> {
     }
 
     fn lock_dispatch(&self) -> MutexGuard<'_, GoalDispatch<A>> {
-        // A panic while this is locked can only come from the callback that drains a receiver,
-        // and that leaves the dispatch intact.
+        // No goal callback runs while this is locked, so the dispatch is always intact.
         self.dispatch.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
