@@ -27,6 +27,13 @@ It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs
 - `clock`: clocks with a time source, and timers that use them
 - `level`: changing log levels (issue #750 has no fix yet)
 - `panic`: panics inside callbacks
+- `exit`: ending the process in the middle of a program, from any thread or by returning from `main`
+
+Some known bugs are avoided instead, because they crash in too many different ways:
+
+- Programs that exit from a thread create a node first, since exiting during the first node creation is not safe.
+- Programs that exit early receive no loaned messages, since exiting while one is alive crashes in Fast DDS.
+- Elements of dynamic message sequences are only swapped with `--with elements`, which finds a use after free.
 
 `cases` has shortened programs for known bugs. They must not give a finding on this branch. `count` also shows how many runs reached the end, because a program that does not start gives no finding either.
 

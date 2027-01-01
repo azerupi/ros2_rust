@@ -1,6 +1,9 @@
 //! Runs a program against the real API.
 
-use crate::program::{Kind, Op, Program, Random, Script, KINDS};
+use crate::{
+    messages::{self, MessagePublisher, TypedMessage},
+    program::{Kind, Op, Program, Random, Script, KINDS},
+};
 use rclrs::*;
 use ros_env::example_interfaces::{
     self,
@@ -11,6 +14,7 @@ use ros_env::example_interfaces::{
 use std::{
     any::Any,
     collections::BTreeMap,
+    io::Write,
     panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -88,6 +92,8 @@ static GOALS: Pool<Goal> = Pool::new();
 static REQUESTS: Pool<RequestedGoalClient<Fibonacci>> = Pool::new();
 static PARAMETERS: Pool<MandatoryParameter<i64>> = Pool::new();
 static CLOCKS: Pool<RosClock> = Pool::new();
+static MESSAGES: Pool<TypedMessage> = Pool::new();
+static MESSAGE_PUBLISHERS: Pool<MessagePublisher> = Pool::new();
 /// Everything else that has to stay alive, such as promises and the entities of workers.
 static HELD: Pool<Anything> = Pool::new();
 
@@ -118,6 +124,8 @@ fn take(kind: Kind, index: u8) -> Option<Anything> {
         Kind::Parameter => erase(PARAMETERS.take(index)),
         Kind::Clock => erase(CLOCKS.take(index)),
         Kind::Held => HELD.take(index),
+        Kind::Message => erase(MESSAGES.take(index)),
+        Kind::MessagePublisher => erase(MESSAGE_PUBLISHERS.take(index)),
     }
 }
 
@@ -152,27 +160,59 @@ impl Callback {
 /// Runs a program and then drops everything that is left.
 pub fn run_program(program: &Program) {
     // Creating the first context from several threads is a known bug (issue #749).
-    drop(Context::default());
+    messages::WITHOUT_LOANS.store(
+        program.leave.is_some() || program.exits_from_thread(),
+        Ordering::Relaxed,
+    );
+    let context = Context::default();
+    if program.exits_from_thread() {
+        // Exiting from another thread while the first node is created is a known bug, because
+        // the exit hook is not installed yet (BL 32).
+        let executor = context.create_basic_executor();
+        drop(executor.create_node("first"));
+    }
+    drop(context);
 
-    let barrier = Barrier::new(program.threads.len());
-    thread::scope(|scope| {
-        for ops in &program.threads {
-            let barrier = &barrier;
-            scope.spawn(move || {
+    let barrier = Arc::new(Barrier::new(program.threads.len()));
+    let threads: Vec<_> = program
+        .threads
+        .iter()
+        .cloned()
+        .map(|ops| {
+            let barrier = Arc::clone(&barrier);
+            thread::spawn(move || {
                 barrier.wait();
-                for op in ops {
+                for op in &ops {
                     // A panic inside rclrs is a finding. Continue, like an application that
                     // catches it would.
                     let _ = catch_unwind(AssertUnwindSafe(|| run(op)));
                 }
-            });
-        }
-    });
+            })
+        })
+        .collect();
+
+    if let Some(ms) = program.leave {
+        thread::sleep(Duration::from_millis(u64::from(ms)));
+        count("Leave", true);
+        print_statistics();
+        return;
+    }
+    for thread in threads {
+        thread.join().unwrap();
+    }
     eprintln!("teardown");
     teardown(program);
+    print_statistics();
+}
+
+/// This also tells the driver that the program reached its end.
+fn print_statistics() {
+    let mut lines = String::new();
     for (name, (tried, succeeded)) in &*STATISTICS.lock().unwrap() {
-        eprintln!("OPERATION {name} {tried} {succeeded}");
+        lines += &format!("OPERATION {name} {tried} {succeeded}\n");
     }
+    // In one write, because other threads can still print.
+    let _ = std::io::stderr().write_all(lines.as_bytes());
 }
 
 fn teardown(program: &Program) {
@@ -646,6 +686,81 @@ fn execute(op: &Op) -> Option<()> {
                     .until_promise_resolved(ready)
                     .timeout(Duration::from_millis(20)),
             )?;
+        }
+
+        Op::Exit => {
+            count("Exit", true);
+            print_statistics();
+            std::process::exit(0);
+        }
+
+        Op::NewMessage { index } => MESSAGES.put(TypedMessage::new(*index)?),
+        Op::ReadMessage { message } => {
+            let message = MESSAGES.take(*message)?;
+            message.read();
+            MESSAGES.put(message);
+        }
+        Op::ChangeMessage { message, seed } => {
+            let mut message = MESSAGES.take(*message)?;
+            message.change(&mut Random::new(u64::from(*seed)));
+            MESSAGES.put(message);
+        }
+        Op::SwapMessages {
+            messages,
+            seed,
+            elements,
+        } => {
+            let mut left = MESSAGES.take(messages.0)?;
+            let Some(mut right) = MESSAGES.take(messages.1) else {
+                MESSAGES.put(left);
+                return None;
+            };
+            left.swap(&mut right, &mut Random::new(u64::from(*seed)), *elements);
+            MESSAGES.put(left);
+            MESSAGES.put(right);
+        }
+        Op::ConvertMessage { message } => MESSAGES.put(MESSAGES.take(*message)?.convert()?),
+        Op::UnloadMessages { index } => messages::unload(*index),
+        Op::NewMessagePublisher {
+            node,
+            index,
+            flavor,
+        } => {
+            let node = NODES.get(*node)?;
+            MESSAGE_PUBLISHERS.put(MessagePublisher::new(&node, *index, *flavor)?);
+        }
+        Op::PublishMessage { publisher, message } => {
+            let publisher = MESSAGE_PUBLISHERS.get(*publisher)?;
+            let message = match MESSAGES.take(*message) {
+                Some(message) if message.index == publisher.index => message,
+                Some(message) => {
+                    MESSAGES.put(message);
+                    TypedMessage::new(publisher.index)?
+                }
+                None => TypedMessage::new(publisher.index)?,
+            };
+            publisher.publish(message.message)?;
+        }
+        Op::NewMessageSubscription {
+            node,
+            index,
+            flavor,
+            script,
+        } => {
+            let node = NODES.get(*node)?;
+            let callback = Callback::new(script);
+            let receive = move |message: Option<TypedMessage>| {
+                count("ReceiveMessage", true);
+                if let Some(message) = message {
+                    MESSAGES.put(message);
+                }
+                callback.run();
+            };
+            let subscription =
+                messages::subscribe(&node, WORKERS.get(0), *index, *flavor, receive, |message| {
+                    HELD.put(message)
+                })?;
+            HELD.put(subscription);
         }
     }
     Some(())

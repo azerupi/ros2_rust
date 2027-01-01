@@ -1,5 +1,6 @@
 //! The random programs, and how to generate and shorten them.
 
+use crate::messages::TYPES;
 use serde::{Deserialize, Serialize};
 
 /// A whole program. Its first thread starts together with the others.
@@ -13,6 +14,9 @@ pub struct Program {
     /// Chance in percent that the checker delays a call, and the longest delay in microseconds.
     #[serde(default = "default_delay")]
     pub delay: (u8, u16),
+    /// Return from `main` after this many milliseconds, while the threads still run.
+    #[serde(default)]
+    pub leave: Option<u16>,
 }
 
 fn default_delay() -> (u8, u16) {
@@ -46,9 +50,11 @@ pub enum Kind {
     Parameter,
     Clock,
     Held,
+    Message,
+    MessagePublisher,
 }
 
-pub const KINDS: [Kind; 17] = {
+pub const KINDS: [Kind; 19] = {
     use Kind::*;
     [
         Executor,
@@ -68,6 +74,8 @@ pub const KINDS: [Kind; 17] = {
         Parameter,
         Clock,
         Held,
+        Message,
+        MessagePublisher,
     ]
 };
 
@@ -302,6 +310,49 @@ pub enum Op {
         executor: u8,
         client: u8,
     },
+
+    /// Ends the process, while other threads still run.
+    Exit,
+
+    // The types are indices into `messages::TYPES`, and the seeds select what happens to
+    // the fields.
+    NewMessage {
+        index: u8,
+    },
+    ReadMessage {
+        message: u8,
+    },
+    ChangeMessage {
+        message: u8,
+        seed: u32,
+    },
+    SwapMessages {
+        messages: (u8, u8),
+        seed: u32,
+        /// Also swap the elements of sequences that `rclrs` only has proxies for.
+        elements: bool,
+    },
+    ConvertMessage {
+        message: u8,
+    },
+    UnloadMessages {
+        index: u8,
+    },
+    NewMessagePublisher {
+        node: u8,
+        index: u8,
+        flavor: u8,
+    },
+    PublishMessage {
+        publisher: u8,
+        message: u8,
+    },
+    NewMessageSubscription {
+        node: u8,
+        index: u8,
+        flavor: u8,
+        script: Script,
+    },
 }
 
 /// Operations that can be turned off, because their bugs would hide others.
@@ -310,6 +361,8 @@ pub struct Features {
     pub clock: bool,
     pub level: bool,
     pub panic: bool,
+    pub exit: bool,
+    pub elements: bool,
 }
 
 /// A small xorshift generator. The same seed always gives the same program.
@@ -317,16 +370,19 @@ pub struct Random {
     state: u64,
     /// How likely each choice in `op` is.
     weights: Vec<u64>,
+    /// The message types of this program. Only two, so that publishers find subscriptions.
+    types: [u8; 2],
 }
 
 /// The number of choices in `Random::op`.
-const CHOICES: usize = 73;
+const CHOICES: usize = 85;
 
 impl Random {
     pub fn new(seed: u64) -> Self {
         Self {
             state: seed.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
             weights: vec![1; CHOICES],
+            types: [0; 2],
         }
     }
 
@@ -345,6 +401,9 @@ impl Random {
             (60, features.panic),
         ] {
             self.weights[choice] = if enabled { 4 } else { 0 };
+        }
+        for index in 0..2 {
+            self.types[index] = self.below(TYPES.len() as u64) as u8;
         }
     }
 
@@ -377,6 +436,14 @@ impl Random {
 
     fn flavor(&mut self) -> u8 {
         self.below(4) as u8
+    }
+
+    fn message_type(&mut self) -> u8 {
+        self.types[self.below(2) as usize]
+    }
+
+    fn seed(&mut self) -> u32 {
+        self.below(1 << 32) as u32
     }
 
     fn period(&mut self) -> u16 {
@@ -598,9 +665,45 @@ impl Random {
                 71 => SpinOnce {
                     executor: self.index(),
                 },
-                _ => SpinUntilReady {
+                72 => SpinUntilReady {
                     executor: self.index(),
                     client: self.index(),
+                },
+                73 => NewMessage {
+                    index: self.message_type(),
+                },
+                74 => ReadMessage {
+                    message: self.index(),
+                },
+                75 | 76 => ChangeMessage {
+                    message: self.index(),
+                    seed: self.seed(),
+                },
+                77 => SwapMessages {
+                    messages: (self.index(), self.index()),
+                    seed: self.seed(),
+                    elements: features.elements,
+                },
+                78 => ConvertMessage {
+                    message: self.index(),
+                },
+                79 => UnloadMessages {
+                    index: self.message_type(),
+                },
+                80 => NewMessagePublisher {
+                    node: self.index(),
+                    index: self.message_type(),
+                    flavor: self.flavor(),
+                },
+                81 | 82 => PublishMessage {
+                    publisher: self.index(),
+                    message: self.index(),
+                },
+                _ => NewMessageSubscription {
+                    node: self.index(),
+                    index: self.message_type(),
+                    flavor: self.index(),
+                    script: self.script(features, depth),
                 },
             }
         }
@@ -622,6 +725,7 @@ impl Program {
             teardown: random.below(u64::MAX),
             parallel_teardown: random.below(3) == 0,
             delay: [(0, 1), (5, 1000), (5, 5000), (30, 1000), (50, 200)][random.below(5) as usize],
+            leave: None,
         };
 
         // Without these, most programs would have nothing to work with for a long time.
@@ -631,7 +735,7 @@ impl Program {
         }
         // One action or service pair, since both ends rarely appear by chance.
         let (node, topic) = (0, 0);
-        match random.below(3) {
+        match random.below(4) {
             0 => start.extend([
                 Op::NewActionServer {
                     node,
@@ -660,6 +764,41 @@ impl Program {
                 },
                 Op::ReceiveGoal { receiver: 0 },
             ]),
+            2 => {
+                // Messages only arrive after both ends have found each other.
+                let index = random.message_type();
+                start.extend([
+                    Op::NewWorker { node },
+                    Op::NewMessagePublisher {
+                        node,
+                        index,
+                        flavor: random.flavor(),
+                    },
+                    Op::NewMessageSubscription {
+                        node,
+                        index,
+                        flavor: random.index(),
+                        script: random.script(features, 2),
+                    },
+                ]);
+                for _ in 0..1 + random.below(5) {
+                    start.extend([
+                        Op::Spin {
+                            executor: 0,
+                            ms: 10,
+                        },
+                        Op::NewMessage { index },
+                        Op::ChangeMessage {
+                            message: 0,
+                            seed: random.seed(),
+                        },
+                        Op::PublishMessage {
+                            publisher: 0,
+                            message: 0,
+                        },
+                    ]);
+                }
+            }
             _ => {}
         }
         // A few more entities, so that the first steps of all threads have something to use.
@@ -673,6 +812,20 @@ impl Program {
             random.weights = weights;
         }
         program.threads[0].splice(0..0, start);
+
+        if features.exit {
+            match random.below(8) {
+                0 => program.leave = Some(random.below(100) as u16),
+                // Anywhere, also in callbacks.
+                1 => {
+                    let lists = program.lists();
+                    let list = random.below(lists.len() as u64) as usize;
+                    let position = random.below(lists[list] as u64 + 1) as usize;
+                    program.insert(list, position, Op::Exit);
+                }
+                _ => {}
+            }
+        }
         program
     }
 
@@ -693,6 +846,24 @@ impl Program {
         self.clone()
             .for_each_list(&mut |ops| lengths.push(ops.len()));
         lengths
+    }
+
+    /// Whether a thread other than the main thread can end the process.
+    pub fn exits_from_thread(&self) -> bool {
+        let mut found = false;
+        self.clone()
+            .for_each_list(&mut |ops| found |= ops.iter().any(|op| matches!(op, Op::Exit)));
+        found
+    }
+
+    fn insert(&mut self, list: usize, position: usize, op: Op) {
+        let mut index = 0;
+        self.for_each_list(&mut |ops| {
+            if index == list {
+                ops.insert(position, op.clone());
+            }
+            index += 1;
+        });
     }
 
     /// Returns this program without some operations of one list.
@@ -761,6 +932,7 @@ fn script(op: &mut Op) -> Option<&mut Script> {
         | SetWorkerService { script, .. }
         | SetListener { script, .. }
         | DynamicSubscription { script, .. }
+        | NewMessageSubscription { script, .. }
         | Run { script, .. } => Some(script),
         _ => None,
     }

@@ -144,7 +144,9 @@ pub struct Call {
 impl Call {
     pub fn new(function: &'static str) -> Self {
         let is_main = thread() == std::process::id() as i32;
-        if EXITING.load(Ordering::Relaxed) && !is_main && DEPTH.get() == 0 {
+        // Creating a clock only fills in a struct, it uses nothing that exit tears down.
+        let is_harmless = function == "rcl_clock_init";
+        if EXITING.load(Ordering::Relaxed) && !is_main && !is_harmless && DEPTH.get() == 0 {
             violation(
                 &format!("{function} called on a background thread while the process exits"),
                 &[("call", &Backtrace::force_capture())],

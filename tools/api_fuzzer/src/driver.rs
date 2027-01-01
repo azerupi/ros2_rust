@@ -65,6 +65,8 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
         .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
         // Crashed processes would leave shared memory files behind.
         .env("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")
+        // Fills memory that is freed, so that using it afterwards has an effect.
+        .env("MALLOC_PERTURB_", "165")
         .env("ROS_LOG_DIR", &dir)
         .stdout(Stdio::null())
         .stderr(stderr)

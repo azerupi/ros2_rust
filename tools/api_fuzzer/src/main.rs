@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 mod driver;
+mod messages;
 mod program;
 mod world;
 
@@ -18,7 +19,7 @@ api_fuzzer shrink <program> <text>   shorten a program that gives a finding with
 api_fuzzer count <program>           run a program 40 times and count the findings
 api_fuzzer show <seed>               print the program of a seed
 
-Options: --seconds <n> --jobs <n> --seed <n> --domain <n> --limit <n> --out <dir> --without clock,level,panic";
+Options: --seconds <n> --jobs <n> --seed <n> --domain <n> --limit <n> --out <dir> --without clock,level,panic,exit --with elements";
 
 fn main() {
     let mut words = Vec::new();
@@ -30,6 +31,8 @@ fn main() {
             clock: true,
             level: true,
             panic: true,
+            exit: true,
+            elements: false,
         },
         first_domain: 101,
         limit: Duration::from_secs(12),
@@ -50,8 +53,11 @@ fn main() {
                     clock: !list.contains("clock"),
                     level: !list.contains("level"),
                     panic: !list.contains("panic"),
+                    exit: !list.contains("exit"),
+                    ..settings.features
                 };
             }
+            "--with" => settings.features.elements = value().contains("elements"),
             _ => words.push(arg),
         }
     }
