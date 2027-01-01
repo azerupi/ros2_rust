@@ -83,6 +83,10 @@ where
         let (sender, promise) = Out::create_channel();
         let rmw_message = T::Request::into_rmw_message(request.into_cow());
         let mut sequence_number = -1;
+
+        // Keep the board locked until the request is on it. The response can arrive before
+        // that, and it is ignored if nobody is known to wait for it.
+        let mut board = self.board.lock().map_err(|_| RclrsError::PoisonedMutex)?;
         unsafe {
             // SAFETY: The client handle ensures the rcl_client is valid and
             // our generic system ensures it has the correct type.
@@ -94,10 +98,7 @@ where
         }
         .ok()?;
 
-        self.board
-            .lock()
-            .map_err(|_| RclrsError::PoisonedMutex)?
-            .new_request(sequence_number, sender);
+        board.new_request(sequence_number, sender);
 
         Ok(promise)
     }
@@ -472,30 +473,28 @@ where
 
 type SequenceNumber = i64;
 
-/// This is used internally to monitor the state of active requests, as well as
-/// responses that have arrived without a known request.
+/// This is used internally to monitor the state of active requests.
 struct ClientRequestBoard<T>
 where
     T: rosidl_runtime_rs::Service,
 {
     // This stores all active requests that have not received a response yet
     active_requests: HashMap<SequenceNumber, AnyClientOutputSender<T::Response>>,
-    // This holds responses that came in when no active request matched the
-    // sequence number. This could happen if take_response is triggered before
-    // the new_request for the same sequence number. That is extremely unlikely
-    // to ever happen but is theoretically possible on systems that may exhibit
-    // very strange CPU scheduling patterns, so we should account for it.
-    loose_responses: HashMap<SequenceNumber, (T::Response, rmw_service_info_t)>,
+    // The number of active requests at which to look for abandoned ones again. It grows with
+    // the number that is left, so that the search does not slow down every request.
+    cleanup_threshold: usize,
 }
 
 impl<T> ClientRequestBoard<T>
 where
     T: rosidl_runtime_rs::Service,
 {
+    const MIN_CLEANUP_THRESHOLD: usize = 32;
+
     fn new() -> Self {
         Self {
             active_requests: Default::default(),
-            loose_responses: Default::default(),
+            cleanup_threshold: Self::MIN_CLEANUP_THRESHOLD,
         }
     }
 
@@ -504,26 +503,25 @@ where
         sequence_number: SequenceNumber,
         sender: AnyClientOutputSender<T::Response>,
     ) {
-        if let Some((response, info)) = self.loose_responses.remove(&sequence_number) {
-            // Weirdly the response for this request already arrived, so we'll
-            // send it off immediately.
-            sender.send_response(response, info);
-        } else {
-            self.active_requests.insert(sequence_number, sender);
+        if self.active_requests.len() >= self.cleanup_threshold {
+            // A response may never arrive, so this is the only chance to forget requests whose
+            // promise was dropped.
+            self.active_requests
+                .retain(|_, sender| !sender.is_canceled());
+            self.cleanup_threshold =
+                Self::MIN_CLEANUP_THRESHOLD.max(2 * self.active_requests.len());
         }
+
+        self.active_requests.insert(sequence_number, sender);
     }
 
     fn execute(&mut self, handle: &Arc<ClientHandle>) -> Result<(), RclrsError> {
         match self.take_response(handle) {
             Ok((response, info)) => {
                 let seq = info.request_id.sequence_number;
+                // If the request is unknown, its promise was dropped long ago.
                 if let Some(sender) = self.active_requests.remove(&seq) {
-                    // The active request is available, so send this response off
                     sender.send_response(response, info);
-                } else {
-                    // Weirdly there isn't an active request for this, so save
-                    // it in the loose responses map.
-                    self.loose_responses.insert(seq, (response, info));
                 }
             }
             Err(err) => {
@@ -610,6 +608,7 @@ unsafe impl Send for rcl_client_t {}
 mod tests {
     use super::*;
     use crate::test_helpers::*;
+    use futures::FutureExt;
     use ros_env::test_msgs;
 
     #[test]
@@ -638,5 +637,43 @@ mod tests {
         assert!(types.contains(&"test_msgs/srv/Empty".to_string()));
 
         Ok(())
+    }
+
+    /// Requests without anybody who waits for the response do not use memory forever, also
+    /// if no server ever answers. The others still get their response.
+    #[test]
+    fn requests_with_a_dropped_promise_are_forgotten() {
+        use crate::{Context, CreateBasicExecutor, SpinOptions};
+        use ros_env::test_msgs::srv::{Empty, Empty_Request, Empty_Response};
+        use std::time::Duration;
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("forgotten_requests").unwrap();
+        let client = node.create_client::<Empty>("forgotten_requests").unwrap();
+        let call = || -> Promise<Empty_Response> { client.call(Empty_Request::default()).unwrap() };
+
+        for _ in 0..1000 {
+            drop(call());
+        }
+        let active_requests = || client.board.lock().unwrap().active_requests.len();
+        assert!(active_requests() < 100, "{}", active_requests());
+
+        let _service = node
+            .create_service::<Empty, _>("forgotten_requests", |_: Empty_Request| {
+                Empty_Response::default()
+            })
+            .unwrap();
+        while !client.service_is_ready().unwrap() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let response = call();
+        for _ in 0..5 {
+            drop(call());
+        }
+        let (response, done) = executor.commands().create_notice(response);
+        let options = SpinOptions::new().timeout(Duration::from_secs(10));
+        assert_eq!(executor.spin(options.until_promise_resolved(done)), []);
+        assert!(response.now_or_never().unwrap().is_ok());
     }
 }
