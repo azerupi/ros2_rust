@@ -278,7 +278,7 @@ pub fn subscribe(
 }
 
 /// Something that can be changed in place.
-trait Change {
+pub trait Change {
     fn change(&mut self, random: &mut Random);
 }
 

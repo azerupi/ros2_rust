@@ -2,7 +2,9 @@
 
 use crate::{
     messages::{self, MessagePublisher, TypedMessage},
+    parameters::{self, AnyParameter, ParameterClient},
     program::{Kind, Op, Program, Random, Script, KINDS},
+    settings,
 };
 use rclrs::*;
 use ros_env::example_interfaces::{
@@ -11,6 +13,7 @@ use ros_env::example_interfaces::{
     msg::String as Text,
     srv::{AddTwoInts, AddTwoInts_Request, AddTwoInts_Response},
 };
+use ros_env::rosgraph_msgs::msg::Clock as ClockMessage;
 use std::{
     any::Any,
     collections::BTreeMap,
@@ -94,6 +97,9 @@ static PARAMETERS: Pool<MandatoryParameter<i64>> = Pool::new();
 static CLOCKS: Pool<RosClock> = Pool::new();
 static MESSAGES: Pool<TypedMessage> = Pool::new();
 static MESSAGE_PUBLISHERS: Pool<MessagePublisher> = Pool::new();
+static CONTEXTS: Pool<Context> = Pool::new();
+static ANY_PARAMETERS: Pool<Arc<dyn AnyParameter>> = Pool::new();
+static PARAMETER_CLIENTS: Pool<ParameterClient> = Pool::new();
 /// Everything else that has to stay alive, such as promises and the entities of workers.
 static HELD: Pool<Anything> = Pool::new();
 
@@ -126,6 +132,9 @@ fn take(kind: Kind, index: u8) -> Option<Anything> {
         Kind::Held => HELD.take(index),
         Kind::Message => erase(MESSAGES.take(index)),
         Kind::MessagePublisher => erase(MESSAGE_PUBLISHERS.take(index)),
+        Kind::Context => erase(CONTEXTS.take(index)),
+        Kind::AnyParameter => erase(ANY_PARAMETERS.take(index)),
+        Kind::ParameterClient => erase(PARAMETER_CLIENTS.take(index)),
     }
 }
 
@@ -761,6 +770,213 @@ fn execute(op: &Op) -> Option<()> {
                     HELD.put(message)
                 })?;
             HELD.put(subscription);
+        }
+
+        Op::NewContext { domain, arguments } => {
+            let domain = match domain {
+                0 => None,
+                1 => Some(other_domain()),
+                _ => Some(100_000),
+            };
+            let options = InitOptions::new().with_domain_id(domain);
+            CONTEXTS.put(Context::new(arguments.iter().cloned(), options).ok()?);
+        }
+        Op::NewContextExecutor { context } => {
+            let executor = CONTEXTS.get(*context)?.create_basic_executor();
+            COMMANDS.put(Arc::clone(executor.commands()));
+            EXECUTORS.put(executor);
+        }
+        Op::QueryContext { context } => {
+            let context = CONTEXTS.get(*context)?;
+            let _ = (context.ok(), context.domain_id());
+        }
+        Op::NewNodeWith {
+            commands,
+            name,
+            arguments,
+            options,
+        } => {
+            let is_set = |bit: u8| options & (1 << bit) != 0;
+            let name = format!("fuzz_{name}");
+            let mut node = name
+                .as_str()
+                .arguments(arguments)
+                .use_global_arguments(is_set(0))
+                .enable_rosout(is_set(1))
+                .start_parameter_services(is_set(2))
+                .enable_logger_service(is_set(3));
+            if is_set(4) {
+                node = node.namespace("/fuzz");
+            }
+            if is_set(5) {
+                node = node.clock_qos(settings::qos(&mut Random::new(u64::from(*options))));
+            }
+            NODES.put(COMMANDS.get(*commands)?.create_node(node).ok()?);
+        }
+        Op::NewWithQos {
+            node,
+            topic,
+            what,
+            seed,
+            script,
+        } => new_with_qos(
+            &NODES.get(*node)?,
+            *topic,
+            *what,
+            &mut Random::new(u64::from(*seed)),
+            script,
+        )?,
+
+        Op::DeclareAny {
+            node,
+            name,
+            index,
+            seed,
+            script,
+        } => {
+            let parameter = parameters::declare(
+                &NODES.get(*node)?,
+                parameters::name(*name),
+                *index,
+                &mut Random::new(u64::from(*seed)),
+                shared_callback(script),
+            );
+            ANY_PARAMETERS.put(parameter?);
+        }
+        Op::ReadAny { parameter } => ANY_PARAMETERS.get(*parameter)?.read(),
+        Op::ChangeAny { parameter, seed } => {
+            let random = &mut Random::new(u64::from(*seed));
+            ANY_PARAMETERS.get(*parameter)?.change(random)?;
+        }
+        Op::ListenAny { parameter, script } => {
+            let parameter = ANY_PARAMETERS.get(*parameter)?;
+            parameter.listen(shared_callback(script))?;
+        }
+        Op::WatchAny {
+            commands,
+            parameter,
+            script,
+        } => {
+            let commands = COMMANDS.get(*commands)?;
+            let parameter = ANY_PARAMETERS.get(*parameter)?;
+            let watching = parameter.watch(shared_callback(script))?;
+            HELD.put(Box::new(commands.run(watching)));
+        }
+        Op::UseUndeclared { node, name, seed } => parameters::use_undeclared(
+            &NODES.get(*node)?,
+            parameters::name(*name),
+            &mut Random::new(u64::from(*seed)),
+        )?,
+        Op::NewParameterClient { node, target } => {
+            let client = ParameterClient::new(&NODES.get(*node)?, &format!("fuzz_{target}"));
+            PARAMETER_CLIENTS.put(client?);
+        }
+        Op::CallParameters {
+            client,
+            request,
+            seed,
+            script,
+        } => {
+            let client = PARAMETER_CLIENTS.get(*client)?;
+            let callback = Callback::new(script);
+            let receive = move || {
+                count("ReceiveParameters", true);
+                callback.run();
+            };
+            HELD.put(client.call(*request, &mut Random::new(u64::from(*seed)), receive)?);
+        }
+
+        Op::NodeClockTimer { node, us, script } => {
+            let callback = Callback::new(script);
+            let period = Duration::from_micros(u64::from(*us)).node_time();
+            let timer = NODES
+                .get(*node)?
+                .create_timer_repeating(period, move || callback.run());
+            TIMERS.put(timer.ok()?);
+        }
+        Op::PublishClock { node, ms } => {
+            let publisher = NODES
+                .get(*node)?
+                .create_publisher::<ClockMessage>("/clock")
+                .ok()?;
+            let mut message = ClockMessage::default();
+            message.clock.nanosec = u32::from(*ms) * 1_000_000;
+            publisher.publish(message).ok()?;
+            HELD.put(Box::new(publisher));
+        }
+    }
+    Some(())
+}
+
+/// A domain that no other job uses.
+fn other_domain() -> usize {
+    let domain = std::env::var("ROS_DOMAIN_ID").map_or(0, |domain| domain.parse().unwrap());
+    (domain + 50) % 200
+}
+
+fn shared_callback(script: &Script) -> parameters::Callback {
+    let callback = Callback::new(script);
+    Arc::new(move || callback.run())
+}
+
+/// Creates one of the entities that have a quality of service.
+fn new_with_qos(
+    node: &Node,
+    topic: u8,
+    what: u8,
+    random: &mut Random,
+    script: &Script,
+) -> Option<()> {
+    let callback = Arc::new(Callback::new(script));
+    let (topic, action) = (topic_name(topic), action_name(topic));
+    let service = format!("fuzz_service_{}", random.below(2));
+    let qos = settings::qos(random);
+    match what {
+        0 | 1 => PUBLISHERS.put(node.create_publisher(topic.as_str().qos(qos)).ok()?),
+        2 | 3 => {
+            let options = topic.as_str().qos(qos);
+            let receive = move |_: Text| {
+                count("ReceiveWithQos", true);
+                callback.run();
+            };
+            SUBSCRIPTIONS.put(node.create_subscription(options, receive).ok()?);
+        }
+        4 => {
+            let receive = move |_: &mut usize, _: Text| callback.run();
+            let subscription = WORKERS
+                .get(0)?
+                .create_subscription(topic.as_str().qos(qos), receive);
+            WORKER_SUBSCRIPTIONS.put(subscription.ok()?);
+        }
+        5 => {
+            let options = service.as_str().qos(qos);
+            let respond = move |request| respond(&callback, request);
+            SERVICES.put(node.create_service(options, respond).ok()?);
+        }
+        6 => CLIENTS.put(node.create_client(service.as_str().qos(qos)).ok()?),
+        7 | 8 => {
+            let mut options = ActionServerOptions::new(&action);
+            options.goal_service_qos = qos;
+            options.result_service_qos = settings::qos(random);
+            options.cancel_service_qos = settings::qos(random);
+            options.feedback_topic_qos = settings::qos(random);
+            options.status_topic_qos = settings::qos(random);
+            options.goal_expiration_timeout = settings::expiration(random);
+            if what == 7 {
+                let receive = goal_callback(random.below(6) as u8, script);
+                ACTION_SERVERS.put(node.create_action_server(options, receive).ok()?);
+            } else {
+                RECEIVERS.put(node.create_goal_receiver(options).ok()?);
+            }
+        }
+        _ => {
+            let mut options = ActionClientOptions::new(&action);
+            options.goal_service_qos = qos;
+            options.result_service_qos = settings::qos(random);
+            options.cancel_service_qos = settings::qos(random);
+            options.feedback_topic_qos = settings::qos(random);
+            options.status_topic_qos = settings::qos(random);
+            ACTION_CLIENTS.put(node.create_action_client(options).ok()?);
         }
     }
     Some(())

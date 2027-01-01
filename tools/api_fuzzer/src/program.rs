@@ -1,6 +1,6 @@
 //! The random programs, and how to generate and shorten them.
 
-use crate::messages::TYPES;
+use crate::{messages::TYPES, parameters, settings};
 use serde::{Deserialize, Serialize};
 
 /// A whole program. Its first thread starts together with the others.
@@ -17,6 +17,17 @@ pub struct Program {
     /// Return from `main` after this many milliseconds, while the threads still run.
     #[serde(default)]
     pub leave: Option<u16>,
+    /// Another process that comes and goes while this one runs.
+    #[serde(default)]
+    pub peer: Option<Box<Peer>>,
+}
+
+/// A process in the same ROS domain. It starts again whenever it has ended.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Peer {
+    pub program: Program,
+    /// Kill it after this many milliseconds. The others do not hear that it is gone then.
+    pub kill: Option<u16>,
 }
 
 fn default_delay() -> (u8, u16) {
@@ -52,9 +63,12 @@ pub enum Kind {
     Held,
     Message,
     MessagePublisher,
+    Context,
+    AnyParameter,
+    ParameterClient,
 }
 
-pub const KINDS: [Kind; 19] = {
+pub const KINDS: [Kind; 22] = {
     use Kind::*;
     [
         Executor,
@@ -76,6 +90,9 @@ pub const KINDS: [Kind; 19] = {
         Held,
         Message,
         MessagePublisher,
+        Context,
+        AnyParameter,
+        ParameterClient,
     ]
 };
 
@@ -353,6 +370,85 @@ pub enum Op {
         flavor: u8,
         script: Script,
     },
+
+    NewContext {
+        /// The domain of this process, another one, or one that does not exist.
+        domain: u8,
+        arguments: Vec<String>,
+    },
+    NewContextExecutor {
+        context: u8,
+    },
+    QueryContext {
+        context: u8,
+    },
+    NewNodeWith {
+        commands: u8,
+        name: u8,
+        arguments: Vec<String>,
+        /// One bit for each option.
+        options: u8,
+    },
+
+    /// Creates something with random quality of service.
+    NewWithQos {
+        node: u8,
+        topic: u8,
+        what: u8,
+        seed: u32,
+        script: Script,
+    },
+
+    /// Declares a parameter of any type.
+    DeclareAny {
+        node: u8,
+        name: u8,
+        index: u8,
+        seed: u32,
+        script: Script,
+    },
+    ReadAny {
+        parameter: u8,
+    },
+    ChangeAny {
+        parameter: u8,
+        seed: u32,
+    },
+    ListenAny {
+        parameter: u8,
+        script: Script,
+    },
+    WatchAny {
+        commands: u8,
+        parameter: u8,
+        script: Script,
+    },
+    UseUndeclared {
+        node: u8,
+        name: u8,
+        seed: u32,
+    },
+    NewParameterClient {
+        node: u8,
+        target: u8,
+    },
+    CallParameters {
+        client: u8,
+        request: u8,
+        seed: u32,
+        script: Script,
+    },
+
+    /// A timer that follows the clock of its node, which can be a simulated one.
+    NodeClockTimer {
+        node: u8,
+        us: u16,
+        script: Script,
+    },
+    PublishClock {
+        node: u8,
+        ms: u16,
+    },
 }
 
 /// Operations that can be turned off, because their bugs would hide others.
@@ -363,6 +459,9 @@ pub struct Features {
     pub panic: bool,
     pub exit: bool,
     pub elements: bool,
+    pub peer: bool,
+    /// A domain that does not exist. Creating a node in it ends the process.
+    pub domain: bool,
 }
 
 /// A small xorshift generator. The same seed always gives the same program.
@@ -375,7 +474,10 @@ pub struct Random {
 }
 
 /// The number of choices in `Random::op`.
-const CHOICES: usize = 85;
+const CHOICES: usize = 105;
+
+/// The choices that use the parameters of a node, or drop something.
+const PARAMETER_CHOICES: [usize; 7] = [8, 92, 94, 95, 97, 99, 101];
 
 impl Random {
     pub fn new(seed: u64) -> Self {
@@ -455,6 +557,26 @@ impl Random {
         Script {
             ops: (0..len).map(|_| self.op(features, depth - 1)).collect(),
             owns: (self.below(4) == 0).then(|| (KINDS[2 + self.below(9) as usize], self.index())),
+        }
+    }
+
+    /// Generates something from a few choices only, all of them equally likely.
+    fn only<T>(&mut self, choices: &[usize], generate: impl FnOnce(&mut Self) -> T) -> T {
+        let weights = std::mem::replace(&mut self.weights, vec![0; CHOICES]);
+        for choice in choices {
+            self.weights[*choice] = 1;
+        }
+        let generated = generate(self);
+        self.weights = weights;
+        generated
+    }
+
+    /// A callback of a parameter. It often uses other parameters, which rarely happens by chance.
+    fn parameter_script(&mut self, features: Features, depth: u32) -> Script {
+        if self.below(2) == 0 {
+            self.script(features, depth)
+        } else {
+            self.only(&PARAMETER_CHOICES, |random| random.script(features, depth))
         }
     }
 
@@ -699,11 +821,85 @@ impl Random {
                     publisher: self.index(),
                     message: self.index(),
                 },
-                _ => NewMessageSubscription {
+                83 | 84 => NewMessageSubscription {
                     node: self.index(),
                     index: self.message_type(),
                     flavor: self.index(),
                     script: self.script(features, depth),
+                },
+                85 => NewContext {
+                    domain: if features.domain && self.below(4) == 0 {
+                        2
+                    } else {
+                        self.below(2) as u8
+                    },
+                    arguments: settings::arguments(self),
+                },
+                86 => NewContextExecutor {
+                    context: self.index(),
+                },
+                87 => QueryContext {
+                    context: self.index(),
+                },
+                88 => NewNodeWith {
+                    commands: self.index(),
+                    name: self.topic(),
+                    arguments: settings::arguments(self),
+                    options: self.below(1 << 6) as u8,
+                },
+                89..=91 => NewWithQos {
+                    node: self.index(),
+                    topic: self.topic(),
+                    what: self.below(10) as u8,
+                    seed: self.seed(),
+                    script: self.script(features, depth),
+                },
+                92 | 93 => DeclareAny {
+                    node: self.index(),
+                    name: self.flavor(),
+                    index: self.below(parameters::TYPES) as u8,
+                    seed: self.seed(),
+                    script: self.parameter_script(features, depth),
+                },
+                94 => ReadAny {
+                    parameter: self.index(),
+                },
+                95 | 96 => ChangeAny {
+                    parameter: self.index(),
+                    seed: self.seed(),
+                },
+                97 => ListenAny {
+                    parameter: self.index(),
+                    script: self.parameter_script(features, depth),
+                },
+                98 => WatchAny {
+                    commands: self.index(),
+                    parameter: self.index(),
+                    script: self.parameter_script(features, depth),
+                },
+                99 => UseUndeclared {
+                    node: self.index(),
+                    name: self.flavor(),
+                    seed: self.seed(),
+                },
+                100 => NewParameterClient {
+                    node: self.index(),
+                    target: self.topic(),
+                },
+                101 | 102 => CallParameters {
+                    client: self.index(),
+                    request: self.below(parameters::REQUESTS) as u8,
+                    seed: self.seed(),
+                    script: self.parameter_script(features, depth),
+                },
+                103 => NodeClockTimer {
+                    node: self.index(),
+                    us: self.period(),
+                    script: self.script(features, depth),
+                },
+                _ => PublishClock {
+                    node: self.index(),
+                    ms: self.below(1000) as u16,
                 },
             }
         }
@@ -726,6 +922,7 @@ impl Program {
             parallel_teardown: random.below(3) == 0,
             delay: [(0, 1), (5, 1000), (5, 5000), (30, 1000), (50, 200)][random.below(5) as usize],
             leave: None,
+            peer: None,
         };
 
         // Without these, most programs would have nothing to work with for a long time.
@@ -735,7 +932,7 @@ impl Program {
         }
         // One action or service pair, since both ends rarely appear by chance.
         let (node, topic) = (0, 0);
-        match random.below(4) {
+        match random.below(6) {
             0 => start.extend([
                 Op::NewActionServer {
                     node,
@@ -799,17 +996,63 @@ impl Program {
                     ]);
                 }
             }
+            3 => {
+                start.extend([
+                    Op::DeclareAny {
+                        node,
+                        name: random.flavor(),
+                        index: random.below(parameters::TYPES) as u8,
+                        seed: random.seed(),
+                        script: random.parameter_script(features, 2),
+                    },
+                    Op::NewParameterClient { node, target: 0 },
+                    Op::Spin {
+                        executor: 0,
+                        ms: 20,
+                    },
+                ]);
+                for _ in 0..1 + random.below(5) {
+                    start.extend([
+                        Op::CallParameters {
+                            client: 0,
+                            request: random.below(parameters::REQUESTS) as u8,
+                            seed: random.seed(),
+                            script: random.parameter_script(features, 2),
+                        },
+                        Op::Spin {
+                            executor: 0,
+                            ms: 10,
+                        },
+                    ]);
+                }
+            }
+            4 => {
+                // The same seed gives the same quality of service, so these two fit together.
+                let (seed, script) = (random.seed(), random.script(features, 2));
+                start.extend([0, 2].map(|what| Op::NewWithQos {
+                    node,
+                    topic,
+                    what,
+                    seed,
+                    script: script.clone(),
+                }));
+                for _ in 0..1 + random.below(5) {
+                    start.extend([
+                        Op::Spin {
+                            executor: 0,
+                            ms: 10,
+                        },
+                        Op::Publish { publisher: 0 },
+                    ]);
+                }
+            }
             _ => {}
         }
         // A few more entities, so that the first steps of all threads have something to use.
         for _ in 0..random.below(8) {
-            let weights = std::mem::replace(&mut random.weights, vec![0; CHOICES]);
-            for choice in [17, 21, 24, 30, 31, 32, 35, 37] {
-                random.weights[choice] = 1;
-            }
-            random.weights[57] = weights[57];
-            start.push(random.op(features, 2));
-            random.weights = weights;
+            let mut choices = vec![17, 21, 24, 30, 31, 32, 35, 37, 85, 86, 88, 89, 92, 100];
+            choices.extend(features.clock.then_some(57));
+            start.push(random.only(&choices, |random| random.op(features, 2)));
         }
         program.threads[0].splice(0..0, start);
 
@@ -826,15 +1069,38 @@ impl Program {
                 _ => {}
             }
         }
+        if features.peer && random.below(4) == 0 {
+            // Without the steps that are known to crash, because those crashes say nothing about
+            // the process that is tested.
+            let features = Features {
+                clock: true,
+                ..Default::default()
+            };
+            let mut peer = Self::generate(random.below(u64::MAX), features);
+            peer.leave = (random.below(3) == 0).then(|| random.below(300) as u16);
+            program.peer = Some(Box::new(Peer {
+                program: peer,
+                kill: (random.below(3) == 0).then(|| random.below(500) as u16),
+            }));
+        }
         program
     }
 
     pub fn len(&self) -> usize {
-        self.threads.iter().map(|ops| count(ops)).sum()
+        let peer = self.peer.as_ref().map_or(0, |peer| peer.program.len());
+        peer + self.threads.iter().map(|ops| count(ops)).sum::<usize>()
     }
 
-    /// Calls `f` for every list of operations, including the ones of callbacks.
+    /// Calls `f` for every list of operations, including the ones of the other process.
     fn for_each_list(&mut self, f: &mut dyn FnMut(&mut Vec<Op>)) {
+        self.for_each_own_list(f);
+        if let Some(peer) = &mut self.peer {
+            peer.program.for_each_own_list(f);
+        }
+    }
+
+    /// Calls `f` for every list of operations of this process, including the ones of callbacks.
+    fn for_each_own_list(&mut self, f: &mut dyn FnMut(&mut Vec<Op>)) {
         for ops in &mut self.threads {
             visit(ops, f);
         }
@@ -852,7 +1118,7 @@ impl Program {
     pub fn exits_from_thread(&self) -> bool {
         let mut found = false;
         self.clone()
-            .for_each_list(&mut |ops| found |= ops.iter().any(|op| matches!(op, Op::Exit)));
+            .for_each_own_list(&mut |ops| found |= ops.iter().any(|op| matches!(op, Op::Exit)));
         found
     }
 
@@ -878,6 +1144,14 @@ impl Program {
             index += 1;
         });
         program
+    }
+
+    /// Returns this program without the other process.
+    pub fn without_peer(&self) -> Self {
+        Self {
+            peer: None,
+            ..self.clone()
+        }
     }
 
     /// Returns this program where no callback owns an entity.
@@ -933,6 +1207,12 @@ fn script(op: &mut Op) -> Option<&mut Script> {
         | SetListener { script, .. }
         | DynamicSubscription { script, .. }
         | NewMessageSubscription { script, .. }
+        | NewWithQos { script, .. }
+        | DeclareAny { script, .. }
+        | ListenAny { script, .. }
+        | WatchAny { script, .. }
+        | CallParameters { script, .. }
+        | NodeClockTimer { script, .. }
         | Run { script, .. } => Some(script),
         _ => None,
     }

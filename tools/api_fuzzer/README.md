@@ -18,22 +18,26 @@ cargo run count cases/pr-719.json                # run one program 40 times
 
 Each finding has an `<id>.json` with the shortest program so far and an `<id>.txt` with the stacks.
 
+Some programs have a second process in the same ROS domain. It runs its own random program again and again, and is sometimes killed. It runs without the checker, but a crash of it is a finding too.
+
 It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs need `gdb` to show where the threads wait. Use `--limit 3` to shorten a hang faster.
 
 ## Known bugs
 
-`known.txt` lists bugs that are only counted. This branch is based on `fuzz/known-fixes`, which merges the fixes of all known bugs, so only bugs without a fix are left in the list. Some operations can hide other problems if their bugs come back. `--without clock,level,panic` turns them off:
+`known.txt` lists bugs that are only counted. This branch is based on `fuzz/known-fixes`, which merges the fixes of all known bugs, so only bugs without a fix are left in the list. Some operations can hide other problems if their bugs come back. `--without` followed by a list such as `clock,level` turns them off:
 
 - `clock`: clocks with a time source, and timers that use them
 - `level`: changing log levels (issue #750 has no fix yet)
 - `panic`: panics inside callbacks
 - `exit`: ending the process in the middle of a program, from any thread or by returning from `main`
+- `peer`: the second process
 
 Some known bugs are avoided instead, because they crash in too many different ways:
 
 - Programs that exit from a thread create a node first, since exiting during the first node creation is not safe.
 - Programs that exit early receive no loaned messages, since exiting while one is alive crashes in Fast DDS.
 - Elements of dynamic message sequences are only swapped with `--with elements`, which finds a use after free.
+- Nodes in a domain that does not exist are only created with `--with domain`, because Fast DDS then ends the process.
 
 `cases` has shortened programs for known bugs. They must not give a finding on this branch. `count` also shows how many runs reached the end, because a program that does not start gives no finding either.
 
@@ -42,4 +46,5 @@ Some known bugs are avoided instead, because they crash in too many different wa
 - The list of operations shows how often each one did something. An operation that rarely does anything is not tested well.
 - No finding does not mean that there is no bug. Before trusting the silence, check that the fuzzer finds a bug of that kind when its fix is removed.
 - A seed gives the same program again, but not the same timing of the threads.
-- Every job uses its own ROS domain, starting at `--domain`. Do not run two fuzzers on the same domains.
+- Every job uses its own ROS domain, starting at `--domain`. Do not run two fuzzers on the same domains. Some contexts use the domain 50 above that one.
+- `fastdds.xml` keeps the programs on this machine and turns shared memory off. A killed process can leave its shared memory locked, and then every later program in that domain hangs.

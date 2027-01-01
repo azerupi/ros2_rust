@@ -1,13 +1,13 @@
 //! Runs programs in their own processes and sorts out what went wrong.
 
-use crate::program::{Features, Program};
+use crate::program::{Features, Peer, Program};
 use std::{
     collections::BTreeMap,
     fs,
     io::Read,
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
         Mutex,
@@ -52,26 +52,21 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
     let checker =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../rcl_checker/target/debug/librcl_checker.so");
     assert!(checker.exists(), "build tools/rcl_checker first");
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .arg("case")
-        .arg(&case)
+    let domain = (settings.first_domain + job).to_string();
+    let mut child = command(&case, &dir, &domain)
         .env("LD_PRELOAD", checker)
         .env("RCL_CHECKER_LOG", &report)
         .env("RCL_CHECKER_SEED", seed.to_string())
         .env("RCL_CHECKER_DELAY_PERCENT", program.delay.0.to_string())
         .env("RCL_CHECKER_DELAY_MAX_US", program.delay.1.to_string())
         .env("RCL_CHECKER_ALLOW_DEBUGGER", "1")
-        .env("ROS_DOMAIN_ID", (settings.first_domain + job).to_string())
-        .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "LOCALHOST")
-        // Crashed processes would leave shared memory files behind.
-        .env("FASTDDS_BUILTIN_TRANSPORTS", "UDPv4")
-        // Fills memory that is freed, so that using it afterwards has an effect.
-        .env("MALLOC_PERTURB_", "165")
-        .env("ROS_LOG_DIR", &dir)
-        .stdout(Stdio::null())
         .stderr(stderr)
         .spawn()
         .unwrap();
+    let mut peer = program
+        .peer
+        .as_ref()
+        .map(|peer| PeerProcess::start(peer, &dir, &domain));
 
     let start = Instant::now();
     let mut hang = None;
@@ -84,8 +79,12 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
             child.kill().unwrap();
             break child.wait().unwrap();
         }
+        if let Some(peer) = &mut peer {
+            peer.check();
+        }
         thread::sleep(Duration::from_millis(5));
     };
+    let peer = peer.map(PeerProcess::stop);
 
     let report = read(&report);
     let output = read(&output);
@@ -108,7 +107,9 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
     if let (Some(signal), None, false) = (status.signal(), &hang, crashed) {
         findings.push(format!("signal {signal} without a report"));
     }
-    if let (Some(code @ 1..), false) = (status.code(), output.contains("PANIC ")) {
+    // The code of a program that panicked, which has its own finding.
+    const PANICKED: i32 = 101;
+    if let Some(code) = status.code().filter(|code| ![0, PANICKED].contains(code)) {
         findings.push(format!("exit code {code} without a report"));
     }
     if let Some(stacks) = &hang {
@@ -123,8 +124,10 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
             .find(|panic| !panic.contains("requested by the program"))
             .map(|panic| format!("panic at {panic}")),
     );
+    let (peer_findings, peer_output) = peer.unwrap_or_default();
+    findings.extend(peer_findings);
     let log = format!(
-        "{report}\n--- output\n{output}\n{}",
+        "{report}\n--- output\n{output}\n{}\n--- other process\n{peer_output}",
         hang.unwrap_or_default()
     );
 
@@ -142,6 +145,102 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
         findings,
         is_finished: output.contains("OPERATION "),
         log,
+    }
+}
+
+/// A process that runs one program.
+fn command(case: &Path, dir: &Path, domain: &str) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .arg("case")
+        .arg(case)
+        .env("ROS_DOMAIN_ID", domain)
+        // Leaves the choice of the network to the profile. LOCALHOST would add shared memory.
+        .env("ROS_AUTOMATIC_DISCOVERY_RANGE", "SYSTEM_DEFAULT")
+        .env(
+            "FASTRTPS_DEFAULT_PROFILES_FILE",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("fastdds.xml"),
+        )
+        // Fills memory that is freed, so that using it afterwards has an effect.
+        .env("MALLOC_PERTURB_", "165")
+        .env("ROS_LOG_DIR", dir)
+        .stdout(Stdio::null());
+    command
+}
+
+/// Runs the other process again and again. It runs without the checker, because it only has to
+/// appear and disappear, but it must not crash either.
+struct PeerProcess {
+    case: PathBuf,
+    dir: PathBuf,
+    domain: String,
+    kill: Option<Duration>,
+    child: Child,
+    started: Instant,
+    findings: Vec<String>,
+}
+
+impl PeerProcess {
+    fn start(peer: &Peer, dir: &Path, domain: &str) -> Self {
+        let case = dir.join("peer.json");
+        fs::write(&case, serde_json::to_string(&peer.program).unwrap()).unwrap();
+        let _ = fs::remove_file(dir.join("peer.txt"));
+
+        Self {
+            child: Self::spawn(&case, dir, domain),
+            case,
+            dir: dir.to_owned(),
+            domain: domain.to_owned(),
+            kill: peer.kill.map(|ms| Duration::from_millis(u64::from(ms))),
+            started: Instant::now(),
+            findings: Vec::new(),
+        }
+    }
+
+    fn spawn(case: &Path, dir: &Path, domain: &str) -> Child {
+        let output = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(dir.join("peer.txt"))
+            .unwrap();
+        command(case, dir, domain).stderr(output).spawn().unwrap()
+    }
+
+    /// Kills the process when its time is over, and starts it again when it has ended.
+    fn check(&mut self) {
+        if self.kill.is_some_and(|kill| self.started.elapsed() > kill) {
+            let _ = self.child.kill();
+        }
+        if let Some(status) = self.child.try_wait().unwrap() {
+            self.ended(status);
+            self.child = Self::spawn(&self.case, &self.dir, &self.domain);
+            self.started = Instant::now();
+        }
+    }
+
+    fn ended(&mut self, status: ExitStatus) {
+        const KILLED: i32 = 9;
+        if let Some(signal) = status.signal().filter(|signal| *signal != KILLED) {
+            self.findings
+                .push(format!("other process: signal {signal}"));
+        }
+    }
+
+    fn stop(mut self) -> (Vec<String>, String) {
+        let _ = self.child.kill();
+        let status = self.child.wait().unwrap();
+        self.ended(status);
+
+        let output = read(&self.dir.join("peer.txt"));
+        let panic = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("PANIC "))
+            .find(|panic| !panic.contains("requested by the program"));
+        self.findings
+            .extend(panic.map(|panic| format!("other process: panic at {panic}")));
+        self.findings.dedup();
+        // The driver would add these to the operations of the tested process.
+        (self.findings, output.replace("OPERATION ", "PEER "))
     }
 }
 
@@ -180,18 +279,44 @@ fn waiting(stacks: &str) -> String {
             thread.lines().find_map(|line| {
                 let name = line.strip_prefix('#')?;
                 let name = name.split_once(" in ").map_or(name, |(_, name)| name);
-                // Not the frames that only mention rclrs as a type parameter.
-                if !name.starts_with("rclrs::") {
-                    return None;
-                }
-                let end = name.find(['<', '(', ' ', ',']).unwrap_or(name.len());
-                Some(name[..end].to_owned())
+                function(name)
             })
         })
         .collect();
     functions.sort();
     functions.dedup();
     functions.join(", ")
+}
+
+/// The name of a function of rclrs without its type parameters, which is either
+/// `rclrs::module::function` or `<rclrs::module::Type<...>>::function`. Returns nothing for
+/// functions that only mention rclrs as a type parameter.
+fn function(name: &str) -> Option<String> {
+    let path = |text: &str| {
+        let end = text.find(['<', '>', '(', ' ', ',']);
+        text[..end.unwrap_or(text.len())]
+            .trim_end_matches("::")
+            .to_owned()
+    };
+    if name.starts_with("rclrs::") {
+        return Some(path(name));
+    }
+
+    let name = name.strip_prefix('<')?;
+    if !name.starts_with("rclrs::") {
+        return None;
+    }
+    // The function comes after the bracket that closes the type.
+    let mut depth = 1;
+    let end = name.char_indices().find_map(|(index, character)| {
+        match character {
+            '<' => depth += 1,
+            '>' if !name[..index].ends_with('-') => depth -= 1,
+            _ => {}
+        }
+        (depth == 0).then_some(index)
+    })?;
+    Some(path(name) + &path(&name[end + 1..]))
 }
 
 /// Reads the list of known bugs.
@@ -211,18 +336,19 @@ pub fn fuzz(settings: &Settings, first_seed: u64, time: Duration) {
     let next = AtomicU64::new(first_seed);
     // The number of times and the shortest program for every finding.
     let found: Mutex<BTreeMap<String, (usize, usize)>> = Mutex::default();
-    let runs = AtomicUsize::new(0);
+    let (runs, finished) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let operations: Mutex<BTreeMap<String, (usize, usize)>> = Mutex::default();
     thread::scope(|scope| {
         for job in 0..settings.jobs {
             let (known, next, found, runs) = (&known, &next, &found, &runs);
-            let operations = &operations;
+            let (operations, finished) = (&operations, &finished);
             scope.spawn(move || {
                 while start.elapsed() < time {
                     let seed = next.fetch_add(1, Ordering::Relaxed);
                     let program = Program::generate(seed, settings.features);
                     let outcome = run_once(settings, &program, job, seed);
                     runs.fetch_add(1, Ordering::Relaxed);
+                    finished.fetch_add(usize::from(outcome.is_finished), Ordering::Relaxed);
                     for line in outcome.log.lines() {
                         let words: Vec<_> = line.split(' ').collect();
                         if let ["OPERATION", name, tried, succeeded] = words[..] {
@@ -259,8 +385,9 @@ pub fn fuzz(settings: &Settings, first_seed: u64, time: Duration) {
     }
     println!();
     println!(
-        "{} programs, seeds {first_seed} to {}",
+        "{} programs, {} reached their end, seeds {first_seed} to {}",
         runs.into_inner(),
+        finished.into_inner(),
         next.into_inner() - 1
     );
     let mut found: Vec<_> = found.into_inner().unwrap().into_iter().collect();
@@ -340,6 +467,12 @@ pub fn shrink(settings: &Settings, mut program: Program, finding: &str, time: Du
     let mut changed = true;
     while changed && start.elapsed() < time {
         changed = false;
+        if program.peer.is_some() {
+            let candidate = program.without_peer();
+            if still_fails(&candidate) {
+                program = candidate;
+            }
+        }
         let candidate = program.without_owned();
         if serde_json::to_string(&candidate).unwrap() != serde_json::to_string(&program).unwrap()
             && still_fails(&candidate)
@@ -404,4 +537,29 @@ pub fn count(settings: &Settings, program: &Program, times: usize) {
     }
     let finished = finished.into_inner();
     println!("{finished:5} of {times}  reached the end of the program");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::function;
+
+    #[test]
+    fn names_of_functions() {
+        let name = |text| function(text).unwrap_or_default();
+        assert_eq!(
+            name("rclrs::process_exit::enter ()"),
+            "rclrs::process_exit::enter"
+        );
+        assert_eq!(
+            name("<rclrs::node::NodeOptions>::build ()"),
+            "rclrs::node::NodeOptions::build"
+        );
+        assert_eq!(
+            name(
+                "<rclrs::service::State<a::B, alloc::sync::Arc<rclrs::node::N>>>::create::<u8> ()"
+            ),
+            "rclrs::service::State::create",
+        );
+        assert_eq!(name("<alloc::sync::Arc<rclrs::node::N>>::drop ()"), "");
+    }
 }
