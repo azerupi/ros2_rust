@@ -661,4 +661,68 @@ mod tests {
             "the error was not reported: {errors:?}",
         );
     }
+
+    /// A panic in a callback reaches the caller of `spin`. If that one catches it, then the
+    /// executor and all of its entities still work.
+    #[test]
+    fn an_executor_can_spin_again_after_a_panic() {
+        use std::{
+            panic::{catch_unwind, AssertUnwindSafe},
+            sync::atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut executor = Context::default().create_basic_executor();
+        let node = executor.create_node("spin_after_panic").unwrap();
+        let worker = node.create_worker(());
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_cb = Arc::clone(&count);
+        let _node_timer = node
+            .create_timer_repeating(Duration::from_millis(1), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+        let count_cb = Arc::clone(&count);
+        let _worker_timer = worker
+            .create_timer_repeating(Duration::from_millis(1), move || {
+                count_cb.fetch_add(1, Ordering::Relaxed);
+            })
+            .unwrap();
+
+        // The first one panics on the thread of a worker, the second one on the thread that spins.
+        let _oneshot = worker
+            .create_timer_oneshot(Duration::ZERO, || panic!("on a worker"))
+            .unwrap();
+        for expected in ["on a worker", "in a task"] {
+            if expected == "in a task" {
+                drop(executor.commands().run(async { panic!("in a task") }));
+            }
+
+            let options = SpinOptions::new().timeout(Duration::from_secs(10));
+            let panic = catch_unwind(AssertUnwindSafe(|| executor.spin(options))).unwrap_err();
+            assert_eq!(panic.downcast_ref::<&str>(), Some(&expected));
+
+            count.store(0, Ordering::Relaxed);
+            executor.spin(SpinOptions::new().timeout(Duration::from_millis(100)));
+            assert!(count.load(Ordering::Relaxed) > 10);
+        }
+    }
+
+    #[test]
+    fn spin_async_passes_on_the_panic_of_a_callback() {
+        use futures::FutureExt;
+        use std::panic::AssertUnwindSafe;
+
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("spin_async_panic").unwrap();
+        let _timer = node
+            .create_timer_oneshot(Duration::ZERO, || panic!("in a callback"))
+            .unwrap();
+
+        let options = SpinOptions::new().timeout(Duration::from_secs(10));
+        let spin = AssertUnwindSafe(executor.spin_async(options)).catch_unwind();
+        let Err(panic) = futures::executor::block_on(spin) else {
+            unreachable!("the callback panics");
+        };
+        assert_eq!(panic.downcast_ref::<&str>(), Some(&"in a callback"));
+    }
 }

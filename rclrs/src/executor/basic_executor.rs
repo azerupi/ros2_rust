@@ -10,12 +10,13 @@ use futures::{
 };
 use std::{
     any::Any,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{channel, Receiver, Sender},
         Arc, Mutex, Weak,
     },
-    task::Context as TaskContext,
+    task::{Context as TaskContext, Poll},
     time::Instant,
 };
 
@@ -116,6 +117,11 @@ impl ExecutorRuntime for BasicExecutorRuntime {
             }
         }
 
+        // A callback can also panic on this thread. Stop the workers before that reaches the
+        // caller, so that the executor is complete again and can be dropped or used once more.
+        let halt_spinning = Arc::clone(&conditions.halt_spinning);
+        let mut pending_panic = None;
+
         // Use this to terminate the spinning once the wait set is finished.
         let workers_finished_clone = Arc::clone(&workers_finished);
         self.task_sender.add_async_task(Box::pin(async move {
@@ -140,16 +146,24 @@ impl ExecutorRuntime for BasicExecutorRuntime {
                 let task_context = &mut TaskContext::from_waker(&waker);
                 // Poll the future inside the task so it can do some work and
                 // tell us its state.
-                if future.as_mut().poll(task_context).is_pending() {
+                let poll = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(task_context)));
+                match poll {
                     // The task is still pending, so return the future to its
                     // task so it can be processed again when it's ready to
                     // continue.
-                    *future_slot = Some(future);
+                    Ok(Poll::Pending) => *future_slot = Some(future),
+                    Ok(Poll::Ready(())) => {}
+                    Err(payload) => {
+                        pending_panic.get_or_insert(payload);
+                        // The order matters, see `process_spin_conditions`.
+                        halt_spinning.store(true, Ordering::Release);
+                        self.all_guard_conditions.trigger();
+                    }
                 }
             }
         }
 
-        let (runners, new_worker_receiver, errors, pending_panic) = worker_result_receiver.recv().expect(
+        let (runners, new_worker_receiver, errors, worker_panic) = worker_result_receiver.recv().expect(
             "Basic executor failed to receive the WaitSetRunner at the end of its spinning. \
             This is a critical bug in rclrs. \
             Please report this bug to the maintainers of rclrs by providing a minimum reproduction of the problem."
@@ -158,8 +172,8 @@ impl ExecutorRuntime for BasicExecutorRuntime {
         self.wait_set_runners = runners;
         self.new_worker_receiver = Some(new_worker_receiver);
 
-        if let Some(panic_payload) = pending_panic {
-            std::panic::resume_unwind(panic_payload);
+        if let Some(panic_payload) = pending_panic.or(worker_panic) {
+            resume_unwind(panic_payload);
         }
 
         errors
@@ -187,19 +201,23 @@ impl ExecutorRuntime for BasicExecutorRuntime {
         // executor. But that would probably require us to introduce a new
         // dependency such as tokio.
         std::thread::spawn(move || {
-            let result = self.spin(conditions);
+            let result = catch_unwind(AssertUnwindSafe(|| self.spin(conditions)));
             sender.send((self as Box<dyn ExecutorRuntime>, result)).ok();
         });
 
         Box::pin(async move {
-            let result = receiver.await.expect(
+            let (runtime, result) = receiver.await.expect(
                 "The basic executor async spin thread was dropped without finishing. \
                 This is a critical bug in rclrs. \
                 Please report this bug to the maintainers of rclrs by providing a minimum reproduction of the problem."
             );
             stop_on_drop.disarm();
 
-            result
+            // A callback panicked, so let the caller see that panic, like `spin` does.
+            (
+                runtime,
+                result.unwrap_or_else(|payload| resume_unwind(payload)),
+            )
         })
     }
 

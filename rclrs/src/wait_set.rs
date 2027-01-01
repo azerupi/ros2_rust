@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    panic::{catch_unwind, resume_unwind, AssertUnwindSafe},
     sync::Arc,
     time::{Duration, Instant},
     vec::Vec,
@@ -232,17 +233,22 @@ impl WaitSet {
 
         // Do not check the readiness if an error was reported.
         let mut r = r;
+        let mut panic = None;
         if r.is_ok() {
             // For the remaining entities, check if they were activated and then run
-            // the callback for those that were. Stop at the first error, but still
-            // re-register below: rcl_wait has nulled every entity that wasn't ready.
-            for waiter in self.primitives.values_mut().flatten() {
-                if let Some(ready) = waiter.is_ready(&self.handle.rcl_wait_set) {
-                    r = f(ready, &mut *waiter.primitive);
-                    if r.is_err() {
-                        break;
+            // the callback for those that were. Stop at the first error or panic, but
+            // still re-register below: rcl_wait has nulled every entity that wasn't ready.
+            let callbacks = catch_unwind(AssertUnwindSafe(|| {
+                for waiter in self.primitives.values_mut().flatten() {
+                    if let Some(ready) = waiter.is_ready(&self.handle.rcl_wait_set) {
+                        f(ready, &mut *waiter.primitive)?;
                     }
                 }
+                Ok(())
+            }));
+            match callbacks {
+                Ok(result) => r = result,
+                Err(payload) => panic = Some(payload),
             }
         }
 
@@ -264,6 +270,10 @@ impl WaitSet {
                     "Error while registering rcl primitives: {err}",
                 );
             }
+        }
+
+        if let Some(payload) = panic {
+            resume_unwind(payload);
         }
 
         r
