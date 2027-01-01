@@ -226,6 +226,11 @@ impl Call {
             other.depends_on.contains(&removed.id) && (!other.internal || kind == Kind::Clock)
         });
         for other in dependents {
+            // rclrs finalizes its nodes on purpose at exit, to stop the threads of the rmw. That
+            // is fine as long as nothing uses the nodes afterwards, which is still checked.
+            if kind == Kind::Node && stack.to_string().contains("__run_exit_handlers") {
+                break;
+            }
             violation(
                 &format!("{kind:?} finalized while a {:?} still uses it", other.kind),
                 &[("finalized", &stack), ("user created", &other.created)],
