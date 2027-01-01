@@ -1,0 +1,18 @@
+[package]
+name = "api_fuzzer"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Runs random programs against the public API of rclrs"
+
+[dependencies]
+# Needed to run the callbacks of actions and async subscriptions
+futures = "0.3"
+rclrs = { path = "../../rclrs" }
+ros-env = "0.3"
+# Needed to store the programs
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+# Not part of the rclrs workspace, this is a development tool.
+[workspace]

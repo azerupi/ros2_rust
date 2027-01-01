@@ -1,0 +1,38 @@
+# api_fuzzer
+
+Runs random programs against the public API of `rclrs`, to find crashes that safe Rust code should never be able to cause.
+
+A program is a list of steps for one or more threads, such as creating a node, publishing, spinning or dropping something. Callbacks have their own small list of steps, so they can also create, drop and replace things. Every program runs in its own process together with [`rcl_checker`](../rcl_checker/README.md), which reports misuse of `rcl` even when nothing crashes.
+
+There is no unsafe code in here. Every crash is a bug in `rclrs` or below it.
+
+## Usage
+
+Run these inside an environment with ROS 2, from this directory. Build `../rcl_checker` first.
+
+```bash
+cargo run fuzz --seconds 60                      # run random programs, save findings to findings/
+cargo run shrink findings/<id>.json '<text>'     # remove steps while the finding still appears
+cargo run count cases/pr-719.json                # run one program 40 times
+```
+
+Each finding has an `<id>.json` with the shortest program so far and an `<id>.txt` with the stacks.
+
+It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs need `gdb` to show where the threads wait. Use `--limit 3` to shorten a hang faster.
+
+## Known bugs
+
+`known.txt` lists bugs that are only counted. Some operations run into known bugs so often that they are off by default. `--with clock,level,panic` turns them on:
+
+- `clock`: clocks with a time source, and timers that use them
+- `level`: changing log levels (issue #750)
+- `panic`: panics inside callbacks (issue #488)
+
+`cases` has shortened programs for known bugs. Remove a line from `known.txt` once its bug is fixed.
+
+## How to read the results
+
+- The list of operations shows how often each one did something. An operation that rarely does anything is not tested well.
+- No finding does not mean that there is no bug. Before trusting the silence, check that the fuzzer finds a bug of that kind when its fix is removed.
+- A seed gives the same program again, but not the same timing of the threads.
+- Every job uses its own ROS domain, starting at `--domain`. Do not run two fuzzers on the same domains.

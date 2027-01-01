@@ -1,0 +1,104 @@
+{
+  "threads": [
+    [
+      "NewExecutor",
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 0
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 4,
+          "flavor": 1,
+          "us": 200,
+          "clock": null,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewSubscription": {
+          "node": 5,
+          "topic": 0,
+          "flavor": 2,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewNode": {
+          "commands": 5,
+          "name": 1
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 2,
+          "flavor": 3,
+          "us": 0,
+          "clock": null,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 0,
+          "flavor": 0,
+          "us": 5000,
+          "clock": null,
+          "script": {
+            "ops": [
+              {
+                "Drop": {
+                  "kind": "Executor",
+                  "index": 1
+                }
+              },
+              "Panic"
+            ],
+            "owns": null
+          }
+        }
+      },
+      {
+        "SetTimer": {
+          "timer": 1,
+          "flavor": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Spin": {
+          "executor": 5,
+          "ms": 0
+        }
+      },
+      {
+        "Spin": {
+          "executor": 1,
+          "ms": 18
+        }
+      },
+      {
+        "Spin": {
+          "executor": 0,
+          "ms": 0
+        }
+      }
+    ]
+  ],
+  "teardown": 238056232756955,
+  "parallel_teardown": true
+}

@@ -1,0 +1,50 @@
+{
+  "threads": [
+    [
+      "NewExecutor",
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 0
+        }
+      },
+      {
+        "NewClient": {
+          "node": 4,
+          "topic": 0
+        }
+      },
+      "Panic",
+      {
+        "NewService": {
+          "node": 3,
+          "topic": 0,
+          "flavor": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Call": {
+          "client": 1,
+          "script": {
+            "ops": [
+              "Panic"
+            ],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Spin": {
+          "executor": 0,
+          "ms": 3
+        }
+      }
+    ]
+  ],
+  "teardown": 178375060913453,
+  "parallel_teardown": true
+}

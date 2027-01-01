@@ -1,0 +1,310 @@
+{
+  "threads": [
+    [
+      "NewExecutor",
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 0
+        }
+      },
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 1
+        }
+      },
+      {
+        "NewGoalReceiver": {
+          "node": 0,
+          "topic": 0
+        }
+      },
+      {
+        "NewActionClient": {
+          "node": 0,
+          "topic": 0
+        }
+      },
+      {
+        "Spin": {
+          "executor": 0,
+          "ms": 20
+        }
+      },
+      {
+        "RequestGoal": {
+          "client": 0
+        }
+      },
+      {
+        "Spin": {
+          "executor": 0,
+          "ms": 20
+        }
+      },
+      {
+        "ReceiveGoal": {
+          "receiver": 0
+        }
+      },
+      {
+        "WorkerTimer": {
+          "worker": 4,
+          "us": 200,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "WorkerTimer": {
+          "worker": 0,
+          "us": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "SetListener": {
+          "listener": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "RequestGoal": {
+          "client": 1
+        }
+      },
+      {
+        "SetWorkerService": {
+          "service": 2,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "SpinAsync": {
+          "executor": 1,
+          "ms": 13
+        }
+      },
+      {
+        "Sleep": {
+          "us": 466
+        }
+      },
+      {
+        "NewNode": {
+          "commands": 4,
+          "name": 0
+        }
+      },
+      {
+        "WorkerService": {
+          "worker": 1,
+          "topic": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "DynamicSubscription": {
+          "node": 4,
+          "topic": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewNode": {
+          "commands": 1,
+          "name": 1
+        }
+      },
+      {
+        "Spin": {
+          "executor": 2,
+          "ms": 3
+        }
+      },
+      {
+        "SetListener": {
+          "listener": 5,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "QueryTimer": {
+          "timer": 4
+        }
+      },
+      {
+        "WorkerService": {
+          "worker": 3,
+          "topic": 1,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "ReceiverIntoServer": {
+          "receiver": 4,
+          "behavior": 4,
+          "script": {
+            "ops": [
+              {
+                "SetWorkerTimer": {
+                  "timer": 5,
+                  "script": {
+                    "ops": [
+                      {
+                        "RequestGoal": {
+                          "client": 3
+                        }
+                      },
+                      {
+                        "DynamicSubscription": {
+                          "node": 2,
+                          "topic": 0,
+                          "script": {
+                            "ops": [],
+                            "owns": null
+                          }
+                        }
+                      },
+                      {
+                        "WorkerListen": {
+                          "worker": 2,
+                          "script": {
+                            "ops": [],
+                            "owns": null
+                          }
+                        }
+                      }
+                    ],
+                    "owns": null
+                  }
+                }
+              },
+              {
+                "SpinAsync": {
+                  "executor": 2,
+                  "ms": 8
+                }
+              }
+            ],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Drop": {
+          "kind": "Parameter",
+          "index": 5
+        }
+      }
+    ],
+    [
+      {
+        "Spin": {
+          "executor": 4,
+          "ms": 17
+        }
+      },
+      {
+        "SetWorkerTimer": {
+          "timer": 2,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "WorkerService": {
+          "worker": 1,
+          "topic": 1,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Drop": {
+          "kind": "GoalRequest",
+          "index": 5
+        }
+      },
+      "NewExecutor",
+      {
+        "DynamicPublish": {
+          "node": 1,
+          "topic": 0
+        }
+      },
+      {
+        "Drop": {
+          "kind": "Worker",
+          "index": 3
+        }
+      },
+      {
+        "Spin": {
+          "executor": 2,
+          "ms": 1
+        }
+      },
+      {
+        "NewWorker": {
+          "node": 3
+        }
+      },
+      {
+        "ResetTimer": {
+          "timer": 5
+        }
+      },
+      {
+        "QueryTimer": {
+          "timer": 0
+        }
+      },
+      {
+        "WorkerService": {
+          "worker": 1,
+          "topic": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      }
+    ],
+    []
+  ],
+  "teardown": 258461694404365,
+  "parallel_teardown": true,
+  "delay": [
+    5,
+    5000
+  ]
+}

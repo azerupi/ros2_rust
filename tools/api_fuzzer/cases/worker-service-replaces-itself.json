@@ -1,0 +1,95 @@
+{
+  "threads": [
+    [
+      "NewExecutor",
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 0
+        }
+      },
+      {
+        "NewWorker": {
+          "node": 0
+        }
+      },
+      {
+        "ReceiverIntoServer": {
+          "receiver": 2,
+          "behavior": 3,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewClient": {
+          "node": 1,
+          "topic": 0
+        }
+      },
+      {
+        "Spin": {
+          "executor": 4,
+          "ms": 4
+        }
+      },
+      {
+        "WorkerService": {
+          "worker": 4,
+          "topic": 0,
+          "script": {
+            "ops": [
+              {
+                "Drop": {
+                  "kind": "Executor",
+                  "index": 1
+                }
+              },
+              {
+                "SetWorkerService": {
+                  "service": 5,
+                  "script": {
+                    "ops": [],
+                    "owns": null
+                  }
+                }
+              }
+            ],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewNode": {
+          "commands": 3,
+          "name": 0
+        }
+      },
+      {
+        "Call": {
+          "client": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Spin": {
+          "executor": 3,
+          "ms": 19
+        }
+      }
+    ],
+    [],
+    []
+  ],
+  "teardown": 219267554797317,
+  "parallel_teardown": true,
+  "delay": [
+    5,
+    5000
+  ]
+}

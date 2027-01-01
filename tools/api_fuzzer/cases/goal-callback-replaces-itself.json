@@ -1,0 +1,68 @@
+{
+  "threads": [
+    [
+      "NewExecutor",
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 0
+        }
+      },
+      {
+        "NewActionServer": {
+          "node": 0,
+          "topic": 0,
+          "behavior": 1,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewActionClient": {
+          "node": 0,
+          "topic": 0
+        }
+      },
+      {
+        "RequestGoal": {
+          "client": 0
+        }
+      },
+      {
+        "SetActionServer": {
+          "server": 0,
+          "behavior": 4,
+          "script": {
+            "ops": [
+              {
+                "SetActionServer": {
+                  "server": 3,
+                  "behavior": 4,
+                  "script": {
+                    "ops": [],
+                    "owns": null
+                  }
+                }
+              }
+            ],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Spin": {
+          "executor": 2,
+          "ms": 13
+        }
+      }
+    ]
+  ],
+  "teardown": 201269539200211,
+  "parallel_teardown": false,
+  "delay": [
+    5,
+    1000
+  ]
+}

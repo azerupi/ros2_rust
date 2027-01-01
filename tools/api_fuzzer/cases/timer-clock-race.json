@@ -1,0 +1,100 @@
+{
+  "threads": [
+    [
+      "NewExecutor",
+      {
+        "NewNode": {
+          "commands": 0,
+          "name": 0
+        }
+      },
+      {
+        "NewClient": {
+          "node": 4,
+          "topic": 0
+        }
+      },
+      {
+        "NewClient": {
+          "node": 2,
+          "topic": 1
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 3,
+          "flavor": 2,
+          "us": 0,
+          "clock": null,
+          "script": {
+            "ops": [
+              {
+                "NewPublisher": {
+                  "node": 3,
+                  "topic": 0
+                }
+              }
+            ],
+            "owns": null
+          }
+        }
+      },
+      "NewClock",
+      {
+        "Drop": {
+          "kind": "Parameter",
+          "index": 4
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 2,
+          "flavor": 1,
+          "us": 200,
+          "clock": 4,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "Spin": {
+          "executor": 3,
+          "ms": 13
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 1,
+          "flavor": 0,
+          "us": 1000,
+          "clock": null,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "NewTimer": {
+          "node": 4,
+          "flavor": 2,
+          "us": 200,
+          "clock": 0,
+          "script": {
+            "ops": [],
+            "owns": null
+          }
+        }
+      },
+      {
+        "QueryGraph": {
+          "node": 1
+        }
+      }
+    ]
+  ],
+  "teardown": 125507058048785,
+  "parallel_teardown": true
+}

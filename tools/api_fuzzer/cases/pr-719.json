@@ -1,0 +1,1 @@
+{"threads":[["NewExecutor",{"NewNode":{"commands":0,"name":0}},{"NewSubscription":{"node":4,"topic":0,"flavor":1,"script":{"ops":[],"owns":null}}},{"NewPublisher":{"node":4,"topic":0}},{"Publish":{"publisher":1}},{"Spin":{"executor":2,"ms":16}},{"Spin":{"executor":3,"ms":1}}]],"teardown":248224677629495,"parallel_teardown":true}
