@@ -555,7 +555,7 @@ fn execute(op: &Op) -> Option<()> {
         }
         Op::SetParameter { parameter } => {
             let parameter = PARAMETERS.take(*parameter)?;
-            let _ = parameter.set(parameter.get() + 1);
+            let _ = parameter.set(parameter.get().wrapping_add(1));
             PARAMETERS.put(parameter);
         }
         Op::QueryGraph { node } => {

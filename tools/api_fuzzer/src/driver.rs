@@ -171,6 +171,10 @@ fn command(executable: &Path, case: &Path, dir: &Path, domain: &str) -> Command 
             "FASTRTPS_DEFAULT_PROFILES_FILE",
             Path::new(env!("CARGO_MANIFEST_DIR")).join("fastdds.xml"),
         )
+        .env(
+            "CYCLONEDDS_URI",
+            concat!("file://", env!("CARGO_MANIFEST_DIR"), "/cyclonedds.xml"),
+        )
         // Fills memory that is freed, so that using it afterwards has an effect.
         .env("MALLOC_PERTURB_", "165")
         // Memory that is still in use at exit is not a bug here. The checker reports signals.

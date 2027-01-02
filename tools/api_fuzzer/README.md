@@ -22,6 +22,12 @@ Some programs have a second process in the same ROS domain. It runs its own rand
 
 It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs need `gdb` to show where the threads wait. Use `--limit 3` to shorten a hang faster.
 
+## Other middleware
+
+Set `RMW_IMPLEMENTATION` to test with `rmw_cyclonedds_cpp` or `rmw_zenoh_cpp`. Zenoh needs a running router (`ros2 run rmw_zenoh_cpp rmw_zenohd`), otherwise the processes do not find each other. All jobs share that router.
+
+Many crashes at exit with these two come from the middleware itself: until [ros2/rmw_implementation#328](https://github.com/ros2/rmw_implementation/pull/328) is released, ROS unloads its library while its threads still run.
+
 ## Errors on purpose
 
 `--with faults` makes 1 to 30% of the calls from `rclrs` to `rcl` return an error instead of running. That tests the code that handles errors, which otherwise hardly ever runs. Each finding lists the calls that failed in its `.txt`.

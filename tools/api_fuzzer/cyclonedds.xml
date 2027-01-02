@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Keeps the programs on this machine. Cyclone DDS waits for a process that ended without a
+     goodbye until its lease runs out, so a short lease keeps that from looking like a hang. -->
+<CycloneDDS xmlns="https://cdds.io/config">
+  <Domain Id="any">
+    <General><Interfaces><NetworkInterface name="lo" multicast="false"/></Interfaces><AllowMulticast>false</AllowMulticast></General>
+    <Discovery><LeaseDuration>1 s</LeaseDuration><ParticipantIndex>auto</ParticipantIndex><MaxAutoParticipantIndex>60</MaxAutoParticipantIndex>
+      <Peers><Peer address="127.0.0.1"/></Peers></Discovery>
+  </Domain>
+</CycloneDDS>

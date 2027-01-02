@@ -61,11 +61,21 @@ pub fn qos(random: &mut Random) -> QoSProfile {
 }
 
 fn duration(random: &mut Random) -> QoSDuration {
+    // With a very short deadline, Cyclone DDS before version 11 is so busy counting missed
+    // deadlines that the publisher or subscription can never be destroyed. rclrs turns zero into
+    // 1 ns, so that is affected too.
+    let is_cyclone = std::env::var("RMW_IMPLEMENTATION").is_ok_and(|rmw| rmw.contains("cyclone"));
+    let (zero, shortest) = if is_cyclone {
+        (Duration::from_millis(1), Duration::from_millis(1))
+    } else {
+        (Duration::ZERO, Duration::from_nanos(1))
+    };
+
     [
         QoSDuration::SystemDefault,
         QoSDuration::Infinite,
-        QoSDuration::Custom(Duration::ZERO),
-        QoSDuration::Custom(Duration::from_nanos(1)),
+        QoSDuration::Custom(zero),
+        QoSDuration::Custom(shortest),
         QoSDuration::Custom(Duration::from_millis(1)),
         QoSDuration::Custom(Duration::from_millis(100)),
         QoSDuration::Custom(Duration::MAX),
