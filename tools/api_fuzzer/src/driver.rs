@@ -22,6 +22,10 @@ pub struct Settings {
     pub features: Features,
     /// Every job uses its own ROS domain, starting at this one.
     pub first_domain: usize,
+    /// The build of this program that runs the random programs, which is normally this one.
+    pub executable: PathBuf,
+    /// The runtime of AddressSanitizer, if `executable` was built with it.
+    pub sanitizer: Option<PathBuf>,
     /// How long a program may run. They normally finish within a second.
     pub limit: Duration,
 }
@@ -52,9 +56,12 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
     let checker =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../rcl_checker/target/debug/librcl_checker.so");
     assert!(checker.exists(), "build tools/rcl_checker first");
+    // The sanitizer has to be loaded before everything else.
+    let sanitizer = settings.sanitizer.as_deref().unwrap_or(Path::new(""));
+    let preload = format!("{}:{}", sanitizer.display(), checker.display());
     let domain = (settings.first_domain + job).to_string();
-    let mut child = command(&case, &dir, &domain)
-        .env("LD_PRELOAD", checker)
+    let mut child = command(&settings.executable, &case, &dir, &domain)
+        .env("LD_PRELOAD", preload)
         .env("RCL_CHECKER_LOG", &report)
         .env("RCL_CHECKER_SEED", seed.to_string())
         .env("RCL_CHECKER_DELAY_PERCENT", program.delay.0.to_string())
@@ -66,7 +73,7 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
     let mut peer = program
         .peer
         .as_ref()
-        .map(|peer| PeerProcess::start(peer, &dir, &domain));
+        .map(|peer| PeerProcess::start(settings, peer, &dir, &domain));
 
     let start = Instant::now();
     let mut hang = None;
@@ -101,15 +108,17 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
             }
         }
     }
+    findings.extend(sanitizer_report(&output));
     let crashed = findings
         .iter()
-        .any(|finding| finding.starts_with("signal "));
+        .any(|finding| finding.starts_with("signal ") || finding.starts_with(SANITIZER));
     if let (Some(signal), None, false) = (status.signal(), &hang, crashed) {
         findings.push(format!("signal {signal} without a report"));
     }
     // The code of a program that panicked, which has its own finding.
     const PANICKED: i32 = 101;
-    if let Some(code) = status.code().filter(|code| ![0, PANICKED].contains(code)) {
+    let code = status.code().filter(|code| ![0, PANICKED].contains(code));
+    if let (Some(code), false) = (code, crashed) {
         findings.push(format!("exit code {code} without a report"));
     }
     if let Some(stacks) = &hang {
@@ -149,8 +158,8 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
 }
 
 /// A process that runs one program.
-fn command(case: &Path, dir: &Path, domain: &str) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+fn command(executable: &Path, case: &Path, dir: &Path, domain: &str) -> Command {
+    let mut command = Command::new(executable);
     command
         .arg("case")
         .arg(case)
@@ -163,6 +172,12 @@ fn command(case: &Path, dir: &Path, domain: &str) -> Command {
         )
         // Fills memory that is freed, so that using it afterwards has an effect.
         .env("MALLOC_PERTURB_", "165")
+        // Memory that is still in use at exit is not a bug here. The checker reports signals.
+        // Overflows of C++ containers give false reports if only some libraries are checked.
+        .env(
+            "ASAN_OPTIONS",
+            "detect_leaks=0:detect_odr_violation=0:detect_container_overflow=0:handle_segv=0:handle_abort=0:handle_sigbus=0:handle_sigfpe=0:handle_sigill=0",
+        )
         .env("ROS_LOG_DIR", dir)
         .stdout(Stdio::null());
     command
@@ -171,9 +186,8 @@ fn command(case: &Path, dir: &Path, domain: &str) -> Command {
 /// Runs the other process again and again. It runs without the checker, because it only has to
 /// appear and disappear, but it must not crash either.
 struct PeerProcess {
-    case: PathBuf,
+    command: Command,
     dir: PathBuf,
-    domain: String,
     kill: Option<Duration>,
     child: Child,
     started: Instant,
@@ -181,29 +195,29 @@ struct PeerProcess {
 }
 
 impl PeerProcess {
-    fn start(peer: &Peer, dir: &Path, domain: &str) -> Self {
+    fn start(settings: &Settings, peer: &Peer, dir: &Path, domain: &str) -> Self {
         let case = dir.join("peer.json");
         fs::write(&case, serde_json::to_string(&peer.program).unwrap()).unwrap();
-        let _ = fs::remove_file(dir.join("peer.txt"));
+        // All runs write to the same file.
+        let output = fs::File::create(dir.join("peer.txt")).unwrap();
+        let mut command = command(&settings.executable, &case, dir, domain);
+        command.stderr(output);
+        if let Some(sanitizer) = &settings.sanitizer {
+            // Without the checker, the sanitizer has to report signals too.
+            command.env("LD_PRELOAD", sanitizer).env(
+                "ASAN_OPTIONS",
+                "detect_leaks=0:detect_odr_violation=0:detect_container_overflow=0:handle_abort=1",
+            );
+        }
 
         Self {
-            child: Self::spawn(&case, dir, domain),
-            case,
+            child: command.spawn().unwrap(),
+            command,
             dir: dir.to_owned(),
-            domain: domain.to_owned(),
             kill: peer.kill.map(|ms| Duration::from_millis(u64::from(ms))),
             started: Instant::now(),
             findings: Vec::new(),
         }
-    }
-
-    fn spawn(case: &Path, dir: &Path, domain: &str) -> Child {
-        let output = fs::File::options()
-            .create(true)
-            .append(true)
-            .open(dir.join("peer.txt"))
-            .unwrap();
-        command(case, dir, domain).stderr(output).spawn().unwrap()
     }
 
     /// Kills the process when its time is over, and starts it again when it has ended.
@@ -213,7 +227,7 @@ impl PeerProcess {
         }
         if let Some(status) = self.child.try_wait().unwrap() {
             self.ended(status);
-            self.child = Self::spawn(&self.case, &self.dir, &self.domain);
+            self.child = self.command.spawn().unwrap();
             self.started = Instant::now();
         }
     }
@@ -236,6 +250,9 @@ impl PeerProcess {
             .lines()
             .filter_map(|line| line.strip_prefix("PANIC "))
             .find(|panic| !panic.contains("requested by the program"));
+        let report = sanitizer_report(&output);
+        self.findings
+            .extend(report.map(|report| format!("other process: {report}")));
         self.findings
             .extend(panic.map(|panic| format!("other process: panic at {panic}")));
         self.findings.dedup();
@@ -250,6 +267,53 @@ fn read(path: &Path) -> String {
         let _ = file.read_to_end(&mut text);
     }
     String::from_utf8_lossy(&text).into_owned()
+}
+
+const SANITIZER: &str = "AddressSanitizer: ";
+
+/// The kind of the first report of AddressSanitizer, where it happened, and the innermost
+/// function of rclrs that led there.
+fn sanitizer_report(output: &str) -> Option<String> {
+    let start = output.find("ERROR: AddressSanitizer: ")?;
+    let report = &output[start + "ERROR: ".len()..];
+    let kind = report[SANITIZER.len()..].split([' ', ':']).next()?;
+
+    // Only the first stack, because the others show who allocated and freed the memory.
+    let stack = report
+        .lines()
+        .skip_while(|line| !line.trim_start().starts_with("#0 "));
+    let functions: Vec<String> = stack
+        .take_while(|line| line.trim_start().starts_with('#'))
+        .filter_map(|line| Some(demangle(line.split_once(" in ")?.1)))
+        .collect();
+
+    // The sanitizer replaces functions such as memcpy, which say little.
+    let place = functions
+        .iter()
+        .find(|name| {
+            !name.contains("libasan")
+                && !name.contains("libsanitizer")
+                // A C++ lambda. The function that calls it says more.
+                && !name.starts_with("operator()")
+        })
+        .map_or("unknown", |name| {
+            let end = name.find('(').into_iter().chain(name.find(" /")).min();
+            &name[..end.unwrap_or(name.len())]
+        })
+        .trim_end();
+    let caller = functions.iter().find_map(|name| function(name));
+    let caller = caller.map_or(String::new(), |caller| format!(" from {caller}"));
+
+    Some(format!("{SANITIZER}{kind} in {place}{caller}"))
+}
+
+/// Makes the name of a Rust function readable. The sanitizer only does that for C++.
+fn demangle(frame: &str) -> String {
+    let (name, place) = frame.split_once(' ').unwrap_or((frame, ""));
+    match rustc_demangle::try_demangle(name) {
+        Ok(name) => format!("{name:#} {place}"),
+        Err(_) => frame.to_owned(),
+    }
 }
 
 /// The stacks of all threads of a process that hangs.
@@ -527,6 +591,10 @@ pub fn count(settings: &Settings, program: &Program, times: usize) {
                 let outcome = run_once(settings, program, job, run as u64);
                 finished.fetch_add(usize::from(outcome.is_finished), Ordering::Relaxed);
                 for finding in outcome.findings {
+                    // Keeps the stacks of the last run with this finding.
+                    let log = settings.out.join(file_name(&finding)).with_extension("txt");
+                    fs::write(log, &outcome.log).unwrap();
+
                     *counts.lock().unwrap().entry(finding).or_default() += 1;
                 }
             });
@@ -541,7 +609,33 @@ pub fn count(settings: &Settings, program: &Program, times: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::function;
+    use super::{function, sanitizer_report};
+
+    #[test]
+    fn names_of_sanitizer_reports() {
+        let report = |frames: &str| {
+            sanitizer_report(&format!(
+                "==1==ERROR: AddressSanitizer: heap-use-after-free on address 0x1\n{frames}\n\n\
+                 freed by thread T0 here:\n    #0 0x1 in rclrs::other::place (/a+0x1)"
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            report(
+                "    #0 0x1 in memcpy (/usr/lib/libasan.so.8+0x1)\n    \
+                 #1 0x1 in rcl_publish /src/publisher.c:12\n    \
+                 #2 0x1 in _RNvNtCse56N8nH3oZv_5rclrs4node4spin (/a+0x1) (BuildId: 1)"
+            ),
+            "AddressSanitizer: heap-use-after-free in rcl_publish from rclrs::node::spin"
+        );
+        assert_eq!(
+            report(
+                "    #0 0x1 in operator() /src/Writer.cpp:12\n    \
+                 #1 0x1 in eprosima::Writer::remove(int, char) /src/Writer.cpp:20"
+            ),
+            "AddressSanitizer: heap-use-after-free in eprosima::Writer::remove"
+        );
+    }
 
     #[test]
     fn names_of_functions() {

@@ -1,3 +1,4 @@
 # Known bugs. A finding that contains the text before => is counted, but not saved or shortened.
 overlap on the first initialization of logging => issue #748
 overlap on a hash map => issue #750
+in forEachUserReader<eprosima::fastrtps::rtps::EDP::pairing_writer_proxy => Fast DDS issue #3303

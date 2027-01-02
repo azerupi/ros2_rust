@@ -10,6 +10,8 @@ description = "Runs random programs against the public API of rclrs"
 futures = "0.3"
 rclrs = { path = "../../rclrs" }
 ros-env = "0.3"
+# Needed to read the reports of AddressSanitizer
+rustc-demangle = "0.1"
 # Needed to store the programs
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

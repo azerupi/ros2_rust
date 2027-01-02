@@ -660,6 +660,11 @@ fn execute(op: &Op) -> Option<()> {
             HELD.put(Box::new(publisher));
         }
         Op::PublishLoaned { node } => {
+            // Fast DDS crashes if the process ends before the message is published.
+            if messages::WITHOUT_LOANS.load(Ordering::Relaxed) {
+                return None;
+            }
+
             // Strings cannot be loaned, so this needs its own type.
             let publisher = NODES
                 .get(*node)?

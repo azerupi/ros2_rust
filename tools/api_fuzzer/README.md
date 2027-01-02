@@ -22,6 +22,19 @@ Some programs have a second process in the same ROS domain. It runs its own rand
 
 It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs need `gdb` to show where the threads wait. Use `--limit 3` to shorten a hang faster.
 
+## AddressSanitizer
+
+A use of freed memory often goes unnoticed, because the memory still looks right. AddressSanitizer reports it when it happens in code that was built with the checks. `asan.sh` runs the fuzzer with it:
+
+```bash
+./asan.sh libraries           # once: build rcl, the middleware and Fast DDS with the checks
+./asan.sh fuzz --seconds 60   # the same arguments as without
+```
+
+The libraries are built from source at the versions that are installed, because the installed ones have no checks. Without that step only `rclrs` itself would be checked. The generated message libraries are still the installed ones, so mistakes inside of them are only noticed by the `malloc` checks.
+
+Programs run about a quarter slower, and their timing is different. A race that the normal build finds may not appear here, so use both.
+
 ## Known bugs
 
 `known.txt` lists bugs that are only counted. This branch is based on `fuzz/known-fixes`, which merges the fixes of all known bugs, so only bugs without a fix are left in the list. Some operations can hide other problems if their bugs come back. `--without` followed by a list such as `clock,level` turns them off:
@@ -35,11 +48,11 @@ It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs
 Some known bugs are avoided instead, because they crash in too many different ways:
 
 - Programs that exit from a thread create a node first, since exiting during the first node creation is not safe.
-- Programs that exit early receive no loaned messages, since exiting while one is alive crashes in Fast DDS.
+- Programs that exit early do not use loaned messages, since exiting while one is alive crashes in Fast DDS.
 - Elements of dynamic message sequences are only swapped with `--with elements`, which finds a use after free.
 - Nodes in a domain that does not exist are only created with `--with domain`, because Fast DDS then ends the process.
 
-`cases` has shortened programs for known bugs. They must not give a finding on this branch. `count` also shows how many runs reached the end, because a program that does not start gives no finding either.
+`cases` has shortened programs for known bugs. They must not give a finding on this branch. `count` also shows how many runs reached the end, because a program that does not start gives no finding either. It saves the stacks of each finding as `<id>.txt` too.
 
 ## How to read the results
 
