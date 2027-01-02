@@ -26,6 +26,9 @@
 //!   use static data that is already destroyed, or even run code of a library
 //!   that `rmw_implementation` has already unloaded. See
 //!   [`stop_middleware_threads`].
+//! - The gate can also keep other threads out for a moment while the process goes
+//!   on, for changes to global data that middleware calls read without a lock.
+//!   See [`enter_exclusive`].
 //! - On Linux (glibc) and macOS, the hook is registered on the main thread's
 //!   TLS destructor list from an initializer section (`.init_array` /
 //!   `__DATA,__mod_init_func`), because libc runs exiting-thread TLS
@@ -61,10 +64,12 @@ use crate::{
 };
 
 const EXITING_BIT: usize = 1 << (usize::BITS - 1);
-const IN_FLIGHT_MASK: usize = !EXITING_BIT;
+const PAUSED_BIT: usize = 1 << (usize::BITS - 2);
+const IN_FLIGHT_MASK: usize = !(EXITING_BIT | PAUSED_BIT);
 
-/// Bits `0..(BITS - 1)` count in-flight middleware FFI calls.
-/// The MSB (`EXITING_BIT`) is set once process exit has started.
+/// The lower bits count in-flight middleware FFI calls.
+/// The MSB (`EXITING_BIT`) is set once process exit has started, and the bit
+/// below it (`PAUSED_BIT`) while an [`ExclusiveMiddlewareGuard`] exists.
 static STATE: AtomicUsize = AtomicUsize::new(0);
 
 /// Ensures only one thread executes the exit quiesce sequence.
@@ -96,11 +101,13 @@ const EXIT_INSIDE_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 /// `thread_local!` storage for the exiting thread has already been destroyed.
 static EXITING_THREAD_ID: AtomicUsize = AtomicUsize::new(0);
 
-/// Cold-path lock and condition variable used only during process exit.
+/// Cold-path lock and condition variable used only during process exit and
+/// while other calls are paused.
 static QUIESCE_LOCK: Mutex<()> = Mutex::new(());
 static QUIESCE_CV: Condvar = Condvar::new();
 
-/// Active wait-set wake-up guard conditions triggered when process exit begins.
+/// Active wait-set wake-up guard conditions triggered when process exit begins
+/// or other calls are paused.
 static ACTIVE_WAIT_SETS: Mutex<Vec<Weak<ExitWakeup>>> = Mutex::new(Vec::new());
 
 /// Nodes that have been initialized and not yet finalized.
@@ -163,10 +170,38 @@ impl Drop for MiddlewareGuard {
     }
 }
 
+/// RAII guard that keeps every other thread out of middleware FFI calls.
+///
+/// Like any [`MiddlewareGuard`], it also counts as an in-flight call itself.
+pub(crate) struct ExclusiveMiddlewareGuard {
+    /// `false` if the current thread was already inside of an FFI call.
+    is_exclusive: bool,
+    /// Released after the `Drop` impl has ended the pause.
+    _guard: MiddlewareGuard,
+    /// The wait sets that were woken up for the pause. These can be the last
+    /// references, so they are dropped at the very end. Finalizing a guard
+    /// condition and maybe its context takes locks and other middleware calls.
+    woken_wait_sets: Vec<Arc<ExitWakeup>>,
+}
+
+impl Drop for ExclusiveMiddlewareGuard {
+    fn drop(&mut self) {
+        if self.is_exclusive {
+            STATE.fetch_and(!PAUSED_BIT, Ordering::SeqCst);
+            let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            QUIESCE_CV.notify_all();
+        }
+    }
+}
+
 #[inline]
 fn release_one() {
     let prev = STATE.fetch_sub(1, Ordering::SeqCst);
-    if (prev & EXITING_BIT != 0) && (prev & IN_FLIGHT_MASK) == 1 {
+    // At exit the last call has to wake up the waiting thread. During a pause it
+    // is the second to last, because the pausing thread is in a call too.
+    let is_awaited = (prev & EXITING_BIT != 0 && prev & IN_FLIGHT_MASK == 1)
+        || (prev & PAUSED_BIT != 0 && prev & IN_FLIGHT_MASK == 2);
+    if is_awaited {
         keep_exit_hook_linked();
         let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         QUIESCE_CV.notify_all();
@@ -179,11 +214,12 @@ pub(crate) fn is_exiting() -> bool {
     STATE.load(Ordering::Acquire) & EXITING_BIT != 0
 }
 
-/// Non-blocking attempt to enter a middleware FFI section.
+/// Attempt to enter a middleware FFI section.
 ///
 /// Returns `None` once process exit has started without parking the calling
-/// thread. Intended for `Drop` implementations (which should skip `rcl_*_fini`
-/// during exit) and [`Context::ok`][crate::Context::ok].
+/// thread. Waits while another thread has an [`ExclusiveMiddlewareGuard`], which
+/// is only a short time. Intended for `Drop` implementations (which should skip
+/// `rcl_*_fini` during exit) and [`Context::ok`][crate::Context::ok].
 #[inline]
 pub(crate) fn try_enter() -> Option<MiddlewareGuard> {
     let already_inside = NESTED_DEPTH.with(|depth| {
@@ -202,23 +238,109 @@ pub(crate) fn try_enter() -> Option<MiddlewareGuard> {
         });
     }
 
-    if STATE.load(Ordering::Acquire) & EXITING_BIT != 0 {
-        return None;
-    }
-    let prev = STATE.fetch_add(1, Ordering::SeqCst);
-    if prev & EXITING_BIT != 0 {
+    loop {
+        let state = STATE.load(Ordering::Acquire);
+        if state & EXITING_BIT != 0 {
+            return None;
+        }
+        if state & PAUSED_BIT != 0 {
+            wait_while_paused();
+            continue;
+        }
+
+        let prev = STATE.fetch_add(1, Ordering::SeqCst);
+        if prev & (EXITING_BIT | PAUSED_BIT) == 0 {
+            debug_assert!(
+                prev < IN_FLIGHT_MASK,
+                "in-flight middleware call counter overflow"
+            );
+            break;
+        }
         release_one();
-        return None;
     }
-    debug_assert!(
-        (prev & IN_FLIGHT_MASK) < IN_FLIGHT_MASK,
-        "in-flight middleware call counter overflow"
-    );
+
     NESTED_DEPTH.with(|depth| depth.set(1));
     Some(MiddlewareGuard {
         is_outer: true,
         _not_send: PhantomData,
     })
+}
+
+/// Enter a middleware FFI section, and keep every other thread out of them.
+///
+/// This is for functions that change global data which other middleware calls
+/// read without a lock, such as the logger levels of `rcutils`. New calls wait
+/// until the guard is dropped, and this function waits for the calls that are
+/// already in flight. Threads that are blocked in `rcl_wait` are woken up for
+/// that, and [`WaitSet::wait`][crate::WaitSet::wait] goes back to waiting
+/// afterwards.
+///
+/// The threads of the middleware itself do not use the gate, so this does not
+/// stop them.
+///
+/// Call this before locking anything, because a call in flight may wait for the
+/// same lock. If the current thread is already inside of an FFI call, other
+/// threads are not kept out. Two threads in that situation would wait for each
+/// other forever.
+///
+/// Once process exit has started, this behaves like [`enter_or_park`].
+pub(crate) fn enter_exclusive() -> Option<ExclusiveMiddlewareGuard> {
+    if NESTED_DEPTH.with(|depth| depth.get() > 0) {
+        return try_enter().map(|guard| ExclusiveMiddlewareGuard {
+            is_exclusive: false,
+            _guard: guard,
+            woken_wait_sets: Vec::new(),
+        });
+    }
+
+    // Start the pause and count this thread in a single step. That way two
+    // threads that want to pause never wait for each other.
+    let mut state = STATE.load(Ordering::Acquire);
+    loop {
+        if state & EXITING_BIT != 0 {
+            park_if_not_exiting_thread();
+            return None;
+        }
+        if state & PAUSED_BIT != 0 {
+            wait_while_paused();
+            state = STATE.load(Ordering::Acquire);
+            continue;
+        }
+
+        let paused = (state | PAUSED_BIT) + 1;
+        match STATE.compare_exchange_weak(state, paused, Ordering::SeqCst, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => state = actual,
+        }
+    }
+    NESTED_DEPTH.with(|depth| depth.set(1));
+    let mut guard = ExclusiveMiddlewareGuard {
+        is_exclusive: true,
+        _guard: MiddlewareGuard {
+            is_outer: true,
+            _not_send: PhantomData,
+        },
+        woken_wait_sets: Vec::new(),
+    };
+
+    if state & IN_FLIGHT_MASK > 0 {
+        guard.woken_wait_sets = wake_wait_sets();
+
+        let mut lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        while STATE.load(Ordering::SeqCst) & IN_FLIGHT_MASK > 1 {
+            lock = QUIESCE_CV.wait(lock).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+    Some(guard)
+}
+
+/// Blocks while another thread has an [`ExclusiveMiddlewareGuard`].
+#[cold]
+fn wait_while_paused() {
+    let mut lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    while STATE.load(Ordering::SeqCst) & PAUSED_BIT != 0 {
+        lock = QUIESCE_CV.wait(lock).unwrap_or_else(|e| e.into_inner());
+    }
 }
 
 /// Enter a fallible middleware FFI section.
@@ -276,7 +398,8 @@ pub(crate) fn exiting_error() -> RclrsError {
 }
 
 /// Internal guard condition owned by each [`WaitSet`][crate::WaitSet] so
-/// `quiesce_for_exit` can immediately wake threads blocked in `rcl_wait`.
+/// `quiesce_for_exit` and [`enter_exclusive`] can immediately wake threads
+/// blocked in `rcl_wait`.
 pub(crate) struct ExitWakeup {
     /// Boxed so the `rcl_guard_condition_t` address stored in `rcl_wait_set_t`
     /// remains stable for the lifetime of the `WaitSet`.
@@ -342,16 +465,26 @@ impl ExitWakeup {
         Ok(())
     }
 
-    fn trigger_for_exit(&self) {
+    /// Returns whether this guard condition ended the last `rcl_wait`.
+    ///
+    /// `rcl_wait_set` must be the wait set that this was added to. This has to be
+    /// the first guard condition that was added.
+    pub(crate) fn has_ended_wait(&self, rcl_wait_set: &rcl_wait_set_t) -> bool {
+        // SAFETY: `guard_conditions` is an array with at least one element, the
+        // one of `self`. `rcl_wait` sets it to null if it was not triggered.
+        unsafe { !(*rcl_wait_set.guard_conditions).is_null() }
+    }
+
+    fn trigger(&self) {
         let mut guard = self
             .guard_condition
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(gc) = guard.as_deref_mut() {
             unsafe {
-                // SAFETY: Called from `quiesce_for_exit` before middleware
-                // destructors run, while `Arc<ExitWakeup>` keeps both the
-                // guard condition and its `ContextHandle` alive.
+                // SAFETY: Called before middleware destructors run, while
+                // `Arc<ExitWakeup>` keeps both the guard condition and its
+                // `ContextHandle` alive.
                 let _ = rcl_trigger_guard_condition(gc);
             }
         }
@@ -604,27 +737,9 @@ fn quiesce_for_exit() {
     // seeing EXITING_BIT is guaranteed to be in `ACTIVE_WAIT_SETS`.
     STATE.fetch_or(EXITING_BIT, Ordering::SeqCst);
 
-    // Snapshot and trigger all live WaitSet wake-up guard conditions without
-    // holding `ACTIVE_WAIT_SETS` across FFI calls.
-    let wakeups: Vec<Arc<ExitWakeup>> = {
-        let mut list = ACTIVE_WAIT_SETS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut strong = Vec::with_capacity(list.len());
-        list.retain(|weak| {
-            if let Some(arc) = weak.upgrade() {
-                strong.push(arc);
-                true
-            } else {
-                false
-            }
-        });
-        strong
-    };
-    for wakeup in wakeups {
-        wakeup.trigger_for_exit();
-        // If this is the last reference, dropping it would take
-        // `ENTITY_LIFECYCLE_MUTEX`, which this thread may already hold.
-        std::mem::forget(wakeup);
-    }
+    // If one of these is the last reference, dropping it would take
+    // `ENTITY_LIFECYCLE_MUTEX`, which this thread may already hold.
+    std::mem::forget(wake_wait_sets());
 
     if is_inside_call {
         give_up_call();
@@ -661,6 +776,34 @@ fn quiesce_for_exit() {
     let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     QUIESCED.store(true, Ordering::Release);
     QUIESCE_CV.notify_all();
+}
+
+/// Wakes up every thread that is blocked in `rcl_wait`.
+///
+/// This also ends the next `rcl_wait` of wait sets that are not waiting right
+/// now, because a guard condition stays triggered until something waits for it.
+///
+/// Returns the references that were needed for that, so that the caller can
+/// decide when it is safe to drop them.
+fn wake_wait_sets() -> Vec<Arc<ExitWakeup>> {
+    // Take a snapshot, so that `ACTIVE_WAIT_SETS` is not locked across FFI calls.
+    let wakeups: Vec<Arc<ExitWakeup>> = {
+        let mut list = ACTIVE_WAIT_SETS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut strong = Vec::with_capacity(list.len());
+        list.retain(|weak| {
+            if let Some(arc) = weak.upgrade() {
+                strong.push(arc);
+                true
+            } else {
+                false
+            }
+        });
+        strong
+    };
+    for wakeup in &wakeups {
+        wakeup.trigger();
+    }
+    wakeups
 }
 
 /// Stops counting the FFI call that the current thread is inside of.

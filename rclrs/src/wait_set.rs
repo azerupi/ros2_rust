@@ -1,4 +1,9 @@
-use std::{collections::HashMap, sync::Arc, time::Duration, vec::Vec};
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+    vec::Vec,
+};
 
 use crate::{
     error::{to_rclrs_result, RclReturnCode, RclrsError, ToResult},
@@ -113,7 +118,7 @@ impl WaitSet {
         timeout: Option<Duration>,
         mut f: impl FnMut(ReadyKind, &mut dyn RclPrimitive) -> Result<(), RclrsError>,
     ) -> Result<(), RclrsError> {
-        let timeout_ns = match timeout.map(|d| d.as_nanos()) {
+        let mut timeout_ns = match timeout.map(|d| d.as_nanos()) {
             None => -1,
             Some(ns) if ns <= i64::MAX as u128 => ns as i64,
             _ => {
@@ -130,35 +135,49 @@ impl WaitSet {
             return Ok(());
         }
 
-        // SAFETY: The comments in rcl mention "This function cannot operate on the same wait set
-        // in multiple threads, and the wait sets may not share content."
-        // * The we have exclusive access to rcl_wait_set because this is a
-        //   mutable borrow of WaitSet, which houses rcl_wait_set.
-        // * We guarantee that the wait sets do not share content by funneling
-        //   the waitable of each primitive to one (and only one) WaitSet when
-        //   the primitive gets constructed. The waitables are never allowed to
-        //   move between wait sets.
-        let r = {
-            let _gate = process_exit::enter()?;
-            match unsafe { rcl_wait(&mut self.handle.rcl_wait_set, timeout_ns) }.ok() {
-                Ok(_) => Ok(()),
-                Err(error) => match error {
-                    RclrsError::RclError { code, msg } => match code {
-                        RclReturnCode::WaitSetEmpty => Ok(()),
-                        _ => Err(RclrsError::RclError { code, msg }),
+        let start = Instant::now();
+        let r = loop {
+            // SAFETY: The comments in rcl mention "This function cannot operate on the same wait set
+            // in multiple threads, and the wait sets may not share content."
+            // * The we have exclusive access to rcl_wait_set because this is a
+            //   mutable borrow of WaitSet, which houses rcl_wait_set.
+            // * We guarantee that the wait sets do not share content by funneling
+            //   the waitable of each primitive to one (and only one) WaitSet when
+            //   the primitive gets constructed. The waitables are never allowed to
+            //   move between wait sets.
+            let r = {
+                let _gate = process_exit::enter()?;
+                match unsafe { rcl_wait(&mut self.handle.rcl_wait_set, timeout_ns) }.ok() {
+                    Ok(_) => Ok(()),
+                    Err(error) => match error {
+                        RclrsError::RclError { code, msg } => match code {
+                            RclReturnCode::WaitSetEmpty => Ok(()),
+                            _ => Err(RclrsError::RclError { code, msg }),
+                        },
+                        _ => Err(error),
                     },
-                    _ => Err(error),
-                },
+                }
+            };
+
+            // If `rcl_wait` was woken because process exit started, we have already
+            // released our `MiddlewareGuard` above; park (on background threads) or
+            // return without running user callbacks or touching the wait set again.
+            if process_exit::is_exiting() {
+                process_exit::park_if_not_exiting_thread();
+                return Err(process_exit::exiting_error());
+            }
+
+            // `rcl_wait` was also woken if another thread had to keep everyone out
+            // of middleware calls for a moment. If nothing else is ready, wait for
+            // the rest of the timeout.
+            if r.is_err() || !self.was_only_woken_by_exit_wakeup() {
+                break r;
+            }
+            self.reset_rcl_primitives()?;
+            if let Some(timeout) = timeout {
+                timeout_ns = timeout.saturating_sub(start.elapsed()).as_nanos() as i64;
             }
         };
-
-        // If `rcl_wait` was woken because process exit started, we have already
-        // released our `MiddlewareGuard` above; park (on background threads) or
-        // return without running user callbacks or touching the wait set again.
-        if process_exit::is_exiting() {
-            process_exit::park_if_not_exiting_thread();
-            return Err(process_exit::exiting_error());
-        }
 
         // Remove any waitables that are no longer being used
         for waitable in self.primitives.values_mut() {
@@ -190,16 +209,7 @@ impl WaitSet {
         // Note that self.clear() will not change the allocated size of each rcl
         // entity container, so we do not need to resize before re-registering
         // the rcl entities.
-        {
-            let _gate = process_exit::enter()?;
-            self.rcl_clear();
-            if let Err(err) = self.register_rcl_primitives() {
-                log_error!(
-                    "rclrs.WaitSet.wait",
-                    "Error while registering rcl primitives: {err}",
-                );
-            }
-        }
+        self.reset_rcl_primitives()?;
 
         r
     }
@@ -222,6 +232,31 @@ impl WaitSet {
         count.guard_conditions += 1;
         unsafe {
             count.resize(&mut self.handle.rcl_wait_set)?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether the last `rcl_wait` ended without any primitive being ready.
+    fn was_only_woken_by_exit_wakeup(&self) -> bool {
+        let rcl_wait_set = &self.handle.rcl_wait_set;
+        self.handle.exit_wakeup.has_ended_wait(rcl_wait_set)
+            && self
+                .primitives
+                .values()
+                .flatten()
+                .all(|waitable| waitable.is_ready(rcl_wait_set).is_none())
+    }
+
+    /// Puts all the waitable entities back into the rcl wait set after `rcl_wait`
+    /// has removed those that were not ready.
+    fn reset_rcl_primitives(&mut self) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
+        self.rcl_clear();
+        if let Err(err) = self.register_rcl_primitives() {
+            log_error!(
+                "rclrs.WaitSet.wait",
+                "Error while registering rcl primitives: {err}",
+            );
         }
         Ok(())
     }
@@ -356,6 +391,59 @@ mod tests {
 
         assert_eq!(executed, 1, "primitives executed after one was triggered");
 
+        Ok(())
+    }
+
+    /// Changing a logger level wakes up every wait set for a moment. Nobody may notice that.
+    #[test]
+    fn wait_is_not_cut_short_by_logger_level_changes() -> Result<(), RclrsError> {
+        const TIMEOUT: Duration = Duration::from_millis(200);
+
+        let context = Context::default();
+        let (condition, waitable) = GuardCondition::new(&context.handle, None);
+        let mut wait_set = WaitSet::new(&context)?;
+        wait_set.add([waitable])?;
+
+        let change_levels = || {
+            std::thread::spawn(|| {
+                let logger = Logger::new("wait_is_not_cut_short").unwrap();
+                for _ in 0..10 {
+                    std::thread::sleep(Duration::from_millis(5));
+                    logger.set_level(LogSeverity::Info).unwrap();
+                }
+            })
+        };
+
+        // Nothing is ready, so this has to use up the whole timeout.
+        let changes = change_levels();
+        let start = std::time::Instant::now();
+        let result = wait_set.wait(Some(TIMEOUT), |_, _| panic!("nothing is ready"));
+        assert!(start.elapsed() >= TIMEOUT, "{:?}", start.elapsed());
+        assert!(matches!(
+            result,
+            Err(RclrsError::RclError {
+                code: RclReturnCode::Timeout,
+                ..
+            })
+        ));
+        changes.join().unwrap();
+
+        // The wait set must still notice what it waits for.
+        let changes = change_levels();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(30));
+            condition.trigger().unwrap();
+            condition
+        });
+        let mut executed = 0;
+        wait_set.wait(None, |_, _| {
+            executed += 1;
+            Ok(())
+        })?;
+        assert_eq!(executed, 1);
+
+        trigger.join().unwrap();
+        changes.join().unwrap();
         Ok(())
     }
 
