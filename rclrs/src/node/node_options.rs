@@ -325,8 +325,12 @@ impl<'a> NodeOptions<'a> {
             #[cfg(not(ros_distro = "humble"))]
             rosout_initialized: AtomicBool::new(false),
         });
-        // Lock after creating `handle` so the guard is released before `handle` is dropped on error.
-        let rcl_context = &mut *commands.context().handle.rcl_context.lock().unwrap();
+
+        // `NodeHandle::drop` locks the context to finalize the rcl node, so this
+        // guard must be gone before `handle` is dropped. Locking after creating
+        // `handle` ensures that for the errors below, and the guard is dropped
+        // explicitly before the `NodeState` takes over the handle.
+        let mut rcl_context = commands.context().handle.rcl_context.lock().unwrap();
 
         unsafe {
             // SAFETY:
@@ -340,7 +344,7 @@ impl<'a> NodeOptions<'a> {
                 &mut *handle.rcl_node.lock().unwrap(),
                 node_name.as_ptr(),
                 node_namespace.as_ptr(),
-                rcl_context,
+                &mut *rcl_context,
                 &rcl_node_options,
             )
             .ok()?;
@@ -381,6 +385,10 @@ impl<'a> NodeOptions<'a> {
                 &rcl_context.global_arguments,
             )?
         };
+
+        // rcl no longer needs the context. From here on, an error can drop the
+        // last reference to the node, which locks the context again.
+        drop(rcl_context);
 
         let logger_name = {
             let rcl_node = handle.rcl_node.lock().unwrap();
@@ -442,7 +450,7 @@ impl<'a> NodeOptions<'a> {
             commands: Arc::clone(commands),
             handle,
         });
-        node.time_source.attach_node(&node);
+        node.time_source.attach_node(&node)?;
 
         if self.start_parameter_services {
             node.parameter.create_services(&node)?;
