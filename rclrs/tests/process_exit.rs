@@ -444,6 +444,36 @@ fn exit_with_live_node_while_other_processes_join() {
     ));
 }
 
+/// A context that is still alive when `main` returns must not crash the process,
+/// even if it never had a node.
+///
+/// DDS middlewares start with the first node, but Zenoh already opens its
+/// session for the context. From then on its threads handle the messages that
+/// tell which nodes and publishers other processes have.
+#[test]
+fn exit_with_context_without_node_while_other_processes_join() {
+    const TEST_NAME: &str = "exit_with_context_without_node_while_other_processes_join";
+
+    if !is_child() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| run_child_scenario(TEST_NAME, 20, 0, true));
+            }
+        });
+        return;
+    }
+
+    std::mem::forget(Context::default());
+
+    // A node in a second context gives the other processes something to handle.
+    // It is dropped normally, so only the first context is left at exit.
+    let executor = Context::default().create_basic_executor();
+    let node = executor
+        .create_node(&format!("exit_context_{}", std::process::id()))
+        .unwrap();
+    drop((node, executor));
+}
+
 /// Nodes that are created and dropped in a background thread while `main`
 /// returns are finalized exactly once, either by that thread or at exit.
 #[test]
