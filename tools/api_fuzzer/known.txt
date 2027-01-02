@@ -4,7 +4,5 @@ overlap on a hash map => issue #750
 in forEachUserReader<eprosima::fastrtps::rtps::EDP::pairing_writer_proxy => Fast DDS issue #3303
 # Only with --with faults
 Unable to create wait set for basic executor => panics by design
-rclrs::process_exit::LiveNode::finalize => BL 40, node creation fails after the executor is gone
-rclrs/src/time_source.rs => BL 41, the subscription to /clock fails
 signal 11 in rcl_action_server_wait_set_get_entities_ready => BL 42, rcl_wait_set_resize fails
 action_server/requested_goal.rs => documented panic of RequestedGoal::accept
