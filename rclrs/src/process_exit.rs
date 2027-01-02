@@ -626,3 +626,111 @@ mod platform {
 }
 
 use platform::{atexit, current_os_thread_id, keep_exit_hook_linked};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+    use ros_env::example_interfaces::msg::Empty;
+    use std::{
+        process::{Command, Stdio},
+        thread,
+    };
+
+    const CHILD_ENV: &str = "RCLRS_EXIT_UNIT_TEST_CHILD";
+    const EXIT_CODE: i32 = 42;
+
+    /// Runs the test with this name again in its own process, which has to end by itself with
+    /// [`EXIT_CODE`]. Returns `false` in that process, so that it can go on with the scenario.
+    fn exits_in_child_process(test_name: &str) -> bool {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            return false;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the process did not exit");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(status.code(), Some(EXIT_CODE), "{status}");
+        true
+    }
+
+    /// Starts a thread that is inside of a middleware call most of the time.
+    fn create_publishers_in_background() {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("exit_inside_call").unwrap();
+
+        thread::spawn(move || {
+            let _executor = executor;
+            loop {
+                let _ = node.create_publisher::<Empty>("exit_inside_call");
+            }
+        });
+    }
+
+    /// Fast DDS calls `exit` itself if the domain ID is too high, while `rclrs` creates a node and
+    /// holds its lifecycle lock. The other thread waits for that lock inside of its own call.
+    #[test]
+    fn exit_inside_call_while_others_wait_for_its_lock() {
+        let name = "process_exit::tests::exit_inside_call_while_others_wait_for_its_lock";
+        if exits_in_child_process(name) {
+            return;
+        }
+
+        create_publishers_in_background();
+        let _gate = enter().unwrap();
+        let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        std::process::exit(EXIT_CODE);
+    }
+
+    /// Same as above, but another thread has already started to end the process, and waits for the
+    /// call to return.
+    #[test]
+    fn exit_inside_call_while_process_exits() {
+        let name = "process_exit::tests::exit_inside_call_while_process_exits";
+        if exits_in_child_process(name) {
+            return;
+        }
+
+        create_publishers_in_background();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _gate = enter().unwrap();
+            let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+            sender.send(()).unwrap();
+            while !is_exiting() {
+                thread::yield_now();
+            }
+
+            // Not `exit`, because it is undefined what happens if two threads call it. This is what
+            // it would run.
+            quiesce_for_exit();
+            loop {
+                thread::park();
+            }
+        });
+        receiver.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        std::process::exit(EXIT_CODE);
+    }
+}
