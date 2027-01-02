@@ -334,7 +334,7 @@ impl<'a> NodeOptions<'a> {
         // explicitly before the `NodeState` takes over the handle.
         let mut rcl_context = commands.context().handle.rcl_context.lock().unwrap();
 
-        unsafe {
+        let init_result = unsafe {
             // SAFETY:
             // * The rcl_node is zero-initialized as mandated by this function.
             // * The strings and node options are copied by this function, so we don't need to keep them alive.
@@ -349,8 +349,22 @@ impl<'a> NodeOptions<'a> {
                 &mut *rcl_context,
                 &rcl_node_options,
             )
-            .ok()?;
+            .ok()
         };
+
+        // The middleware starts with the first node, and everything below can
+        // fail and return early. `rcl_node_init` can also fail after that start:
+        // on Humble it creates the rosout publisher itself. An error can just as
+        // well come before the start, for example for an invalid name, so it must
+        // not use up the registration for the nodes that follow.
+        static ATEXIT_AFTER_INIT: Once = Once::new();
+        static ATEXIT_AFTER_ERROR: Once = Once::new();
+        process_exit::register_atexit_fallback(if init_result.is_ok() {
+            &ATEXIT_AFTER_INIT
+        } else {
+            &ATEXIT_AFTER_ERROR
+        });
+        init_result?;
 
         handle
             .initialized
@@ -380,6 +394,7 @@ impl<'a> NodeOptions<'a> {
             }
         }
 
+        // Once more, because the rosout publisher can load more of the middleware.
         static ATEXIT_ONCE: Once = Once::new();
         process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
