@@ -1,7 +1,7 @@
 use super::GoalStatusCode;
 use crate::{
-    log_error, rcl_bindings::*, ActionServerHandle, GoalUuid, RclErrorMsg, RclReturnCode,
-    RclrsError, ToResult,
+    log_error, process_exit, rcl_bindings::*, ActionServerHandle, GoalUuid, RclErrorMsg,
+    RclReturnCode, RclrsError, ToResult,
 };
 use rosidl_runtime_rs::{Action, RmwResultResponse};
 use std::sync::{Mutex, MutexGuard};
@@ -37,6 +37,9 @@ impl<A: Action> ActionServerGoalHandle<A> {
 
     /// Returns the goal state.
     pub(super) fn get_status(&self) -> GoalStatusCode {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return GoalStatusCode::Unknown;
+        };
         let mut state = GoalStatusCode::Unknown as rcl_action_goal_state_t;
         {
             let rcl_handle = self.lock();
@@ -71,6 +74,7 @@ impl<A: Action> ActionServerGoalHandle<A> {
         action_server_handle: &ActionServerHandle<A>,
         result: RmwResultResponse<A>,
     ) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         self.result_response
             .lock()?
             .provide_result(action_server_handle, &self.uuid, result)
@@ -82,6 +86,7 @@ impl<A: Action> ActionServerGoalHandle<A> {
         action_server_handle: &ActionServerHandle<A>,
         result_request: rmw_request_id_t,
     ) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         self.result_response
             .lock()?
             .add_result_request(action_server_handle, result_request)
@@ -90,6 +95,9 @@ impl<A: Action> ActionServerGoalHandle<A> {
 
 impl<A: Action> Drop for ActionServerGoalHandle<A> {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // SAFETY: There should not be any way for the mutex to be poisoned
         let mut rcl_handle = self.rcl_handle.lock().unwrap();
         unsafe {
@@ -179,6 +187,7 @@ impl<A: Action> ResponseState<A> {
         result_request: &mut rmw_request_id_t,
         result_response: &mut RmwResultResponse<A>,
     ) -> Result<(), RclrsError> {
+        let _gate = process_exit::enter()?;
         unsafe {
             // SAFETY: The action server handle is kept valid by the
             // ActionServerHandle. The compiler ensures we have unique access

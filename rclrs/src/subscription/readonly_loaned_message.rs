@@ -2,7 +2,7 @@ use std::{ops::Deref, sync::Arc};
 
 use rosidl_runtime_rs::Message;
 
-use crate::{rcl_bindings::*, subscription::SubscriptionHandle, ToResult};
+use crate::{process_exit, rcl_bindings::*, subscription::SubscriptionHandle, ToResult};
 
 /// A message that is owned by the middleware, loaned out for reading.
 ///
@@ -35,6 +35,9 @@ where
     T: Message,
 {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         unsafe {
             rcl_return_loaned_message_from_subscription(
                 &*self.handle.lock(),

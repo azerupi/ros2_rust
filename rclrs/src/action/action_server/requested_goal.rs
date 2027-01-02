@@ -2,7 +2,9 @@ use super::{
     AcceptedGoal, ActionServerGoalBoard, ActionServerGoalHandle, LiveActionServerGoal,
     TerminatedGoal,
 };
-use crate::{log_error, rcl_bindings::*, GoalUuid, RclrsError, RclrsErrorFilter, ToResult};
+use crate::{
+    log_error, process_exit, rcl_bindings::*, GoalUuid, RclrsError, RclrsErrorFilter, ToResult,
+};
 use rosidl_runtime_rs::Action;
 use std::sync::Arc;
 
@@ -57,6 +59,7 @@ impl<A: Action> RequestedGoal<A> {
                 .to_rcl()
                 .unwrap_or(builtin_interfaces__msg__Time { sec: 0, nanosec: 0 });
 
+            let _gate = process_exit::enter()?;
             let mut server_handle = self.board.handle.lock();
             let goal_handle_ptr = unsafe {
                 // SAFETY: The action server handle is locked and so synchronized with other
@@ -145,6 +148,7 @@ impl<A: Action> RequestedGoal<A> {
             .to_sec_nanosec()
             .unwrap_or((0, 0));
         let mut response_rmw = <A as Action>::create_goal_response(self.accepted, stamp);
+        let _gate = process_exit::enter()?;
         unsafe {
             rcl_action_send_goal_response(
                 &*self.board.handle.lock(),
@@ -175,6 +179,9 @@ impl<A: Action> RequestedGoal<A> {
 impl<A: Action> Drop for RequestedGoal<A> {
     fn drop(&mut self) {
         if !self.accepted {
+            let Some(_gate) = process_exit::try_enter() else {
+                return;
+            };
             // We should notify that the goal has been rejected.
             if let Err(err) = self.send_goal_response() {
                 log_error!(

@@ -421,6 +421,9 @@ pub fn impl_log_enabled(severity: LogSeverity, logger_name: &LoggerName) -> bool
         {
             let initialized = LOGGING_SEVERITY_LOCK.read().unwrap();
             if *initialized {
+                // This skips the gate of `process_exit`, because it runs for
+                // every log call, and nothing frees the levels at process exit.
+                //
                 // SAFETY: rcutils logging is initialized, so this only reads
                 // rcutils state, and the read lock keeps every change out.
                 return unsafe { rcutils_logging_logger_is_enabled_for(c_name.as_ptr(), severity) };
@@ -477,6 +480,10 @@ pub unsafe fn impl_log(
     file: &CString,
     line: u32,
 ) {
+    let Some(_gate) = crate::process_exit::enter_or_park() else {
+        return;
+    };
+
     // We use a closure here because there are several different points in this
     // function where we may need to run this same logic.
     let send_log = |severity: LogSeverity, logger_name: &CString, message: &CString| {

@@ -1,6 +1,6 @@
 use std::{
     ffi::CString,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
 
 use super::{
@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     error::{RclrsError, ToResult},
+    process_exit,
     rcl_bindings::*,
     Node, PublisherHandle, PublisherOptions, ENTITY_LIFECYCLE_MUTEX,
 };
@@ -72,6 +73,7 @@ impl DynamicPublisherState {
         publisher_options.qos = qos.into();
 
         {
+            let _gate = process_exit::enter()?;
             let rcl_node = node.handle().rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
             unsafe {
@@ -90,6 +92,9 @@ impl DynamicPublisherState {
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         Ok(Arc::new(Self {
             handle: PublisherHandle {
@@ -123,6 +128,7 @@ impl DynamicPublisherState {
         if message.metadata.message_type != self.metadata.message_type {
             return Err(DynamicMessageError::MessageTypeMismatch.into());
         }
+        let _gate = process_exit::enter()?;
         let rcl_publisher = &mut *self.handle.rcl_publisher.lock().unwrap();
         unsafe {
             // SAFETY: The message type is guaranteed to match the publisher type by the type system.

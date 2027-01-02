@@ -3,10 +3,13 @@ use std::{
     ffi::{CStr, CString},
 };
 
-use crate::{rcl_bindings::*, NodeState, QoSProfile, RclrsError, ToResult};
+use crate::{process_exit, rcl_bindings::*, NodeState, QoSProfile, RclrsError, ToResult};
 
 impl Drop for rmw_names_and_types_t {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // SAFETY: No preconditions for this function.
         unsafe {
             rcl_names_and_types_fini(self).ok().unwrap();
@@ -16,6 +19,9 @@ impl Drop for rmw_names_and_types_t {
 
 impl Drop for rmw_topic_endpoint_info_array_t {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         // SAFETY: No preconditions for this function.
         unsafe {
             rmw_topic_endpoint_info_array_fini(self, &mut rcutils_get_default_allocator())
@@ -138,6 +144,7 @@ impl NodeState {
 
     /// Returns a list of all topic names and their types.
     pub fn get_topic_names_and_types(&self) -> Result<TopicNamesAndTypes, RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: Getting a zero-initialized value is always safe
         let mut rcl_names_and_types = unsafe { rmw_get_zero_initialized_names_and_types() };
 
@@ -163,6 +170,7 @@ impl NodeState {
 
     /// Returns a list of all node names.
     pub fn get_node_names(&self) -> Result<Vec<NodeNameInfo>, RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: Getting a zero-initialized value is always safe
         let (mut rcl_names, mut rcl_namespaces) = unsafe {
             (
@@ -210,6 +218,7 @@ impl NodeState {
 
     /// Returns a list of all node names with enclaves.
     pub fn get_node_names_with_enclaves(&self) -> Result<Vec<(NodeNameInfo, String)>, RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: Getting a zero-initialized value is always safe
         let (mut rcl_names, mut rcl_namespaces, mut rcl_enclaves) = unsafe {
             (
@@ -267,6 +276,7 @@ impl NodeState {
             s: topic.to_string(),
             err,
         })?;
+        let _gate = process_exit::enter()?;
         let mut count: usize = 0;
 
         // SAFETY: The topic_name string was correctly allocated previously
@@ -283,6 +293,7 @@ impl NodeState {
             s: topic.to_string(),
             err,
         })?;
+        let _gate = process_exit::enter()?;
         let mut count: usize = 0;
 
         // SAFETY: The topic_name string was correctly allocated previously
@@ -335,6 +346,7 @@ impl NodeState {
                 err,
             })?;
 
+        let _gate = process_exit::enter()?;
         // SAFETY: node_name and node_namespace have been zero-initialized.
         unsafe {
             let rcl_node = self.handle.rcl_node.lock().unwrap();
@@ -367,6 +379,7 @@ impl NodeState {
             err,
         })?;
 
+        let _gate = process_exit::enter()?;
         // SAFETY: Getting a zero-initialized value is always safe.
         let mut rcl_publishers_info =
             unsafe { rmw_get_zero_initialized_topic_endpoint_info_array() };

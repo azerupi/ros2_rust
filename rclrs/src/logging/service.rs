@@ -1,8 +1,9 @@
 use ros_env::rcl_interfaces::{msg::rmw::*, srv::rmw::*};
 
 use crate::{
-    rcl_bindings::rcutils_logging_get_logger_level, set_logger_level, IntoPrimitiveOptions,
-    LogSeverity, Node, QoSProfile, RclrsError, Service, ENTITY_LIFECYCLE_MUTEX,
+    process_exit, rcl_bindings::rcutils_logging_get_logger_level, set_logger_level,
+    IntoPrimitiveOptions, LogSeverity, Node, QoSProfile, RclrsError, Service,
+    ENTITY_LIFECYCLE_MUTEX,
 };
 
 // The variables only exist to keep a strong reference to the services and are technically unused.
@@ -38,6 +39,7 @@ fn get_logger_levels(req: GetLoggerLevels_Request) -> GetLoggerLevels_Response {
         .map(|name| {
             let raw_level = {
                 let c_name = name.to_cstr();
+                let _gate = process_exit::enter_or_park();
                 let _lifecycle = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
                 // SAFETY: The precondition are:
                 // - we are passing in a valid CString, borrowed from the request String

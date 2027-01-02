@@ -2,11 +2,14 @@ use std::{
     ffi::CString,
     os::raw::c_char,
     string::String,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
     vec::Vec,
 };
 
-use crate::{rcl_bindings::*, Executor, ExecutorRuntime, LoggingLifecycle, RclrsError, ToResult};
+use crate::{
+    process_exit, rcl_bindings::*, Executor, ExecutorRuntime, LoggingLifecycle, RclrsError,
+    ToResult,
+};
 
 /// This is locked whenever initializing or dropping any middleware entity
 /// because we have found issues in RCL and some RMW implementations that
@@ -24,6 +27,9 @@ pub(crate) static ENTITY_LIFECYCLE_MUTEX: Mutex<()> = Mutex::new(());
 
 impl Drop for rcl_context_t {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         unsafe {
             // The context may be invalid when rcl_init failed, e.g. because of invalid command
             // line arguments.
@@ -131,6 +137,7 @@ impl Context {
         args: impl IntoIterator<Item = String>,
         options: InitOptions,
     ) -> Result<Self, RclrsError> {
+        let _gate = process_exit::enter()?;
         // SAFETY: Getting a zero-initialized value is always safe
         let mut rcl_context = unsafe { rcl_get_zero_initialized_context() };
         let cstring_args: Vec<CString> = args
@@ -179,6 +186,9 @@ impl Context {
         // No other conditions are needed.
         let logging = unsafe { LoggingLifecycle::configure(&rcl_context)? };
 
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
+
         Ok(Self {
             handle: Arc::new(ContextHandle {
                 rcl_context: Mutex::new(rcl_context),
@@ -214,6 +224,9 @@ impl Context {
     ///
     /// [1]: https://docs.ros.org/en/rolling/Concepts/About-Domain-ID.html
     pub fn domain_id(&self) -> usize {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return 0;
+        };
         let mut domain_id: usize = 0;
         let ret = unsafe {
             rcl_context_get_domain_id(
@@ -229,8 +242,11 @@ impl Context {
     /// Checks if the context is still valid.
     ///
     /// This will return `false` when a signal has caused the context to shut down (currently
-    /// unimplemented).
+    /// unimplemented) or when the process is exiting.
     pub fn ok(&self) -> bool {
+        let Some(_gate) = process_exit::try_enter() else {
+            return false;
+        };
         // This will currently always return true, but once we have a signal handler, the signal
         // handler could call `rcl_shutdown()`, hence making the context invalid.
         let rcl_context = &mut *self.handle.rcl_context.lock().unwrap();

@@ -1,17 +1,18 @@
 use std::{
     borrow::Borrow,
     ffi::{CStr, CString},
-    sync::{atomic::AtomicBool, Arc, Mutex},
+    sync::{atomic::AtomicBool, Arc, Mutex, Once},
 };
 
 use futures::channel::mpsc::unbounded;
 
 use crate::{
     node::node_graph_task::{node_graph_task, NodeGraphAction},
+    process_exit,
     rcl_bindings::*,
     ClockType, ExecutorCommands, GuardCondition, Logger, Node, NodeHandle, NodeState,
-    ParameterInterface, QoSProfile, RclrsError, TimeSource, ToResult, ENTITY_LIFECYCLE_MUTEX,
-    QOS_PROFILE_CLOCK,
+    ParameterInterface, QoSProfile, RclReturnCode, RclrsError, TimeSource, ToResult,
+    ENTITY_LIFECYCLE_MUTEX, QOS_PROFILE_CLOCK,
 };
 
 /// This trait helps to build [`NodeOptions`] which can be passed into
@@ -315,6 +316,7 @@ impl<'a> NodeOptions<'a> {
                 err,
                 s: self.namespace.to_owned(),
             })?;
+        let _gate = process_exit::enter()?;
         let rcl_node_options = self.create_rcl_node_options()?;
 
         let handle = Arc::new(NodeHandle {
@@ -332,7 +334,7 @@ impl<'a> NodeOptions<'a> {
         // explicitly before the `NodeState` takes over the handle.
         let mut rcl_context = commands.context().handle.rcl_context.lock().unwrap();
 
-        unsafe {
+        let init_result = unsafe {
             // SAFETY:
             // * The rcl_node is zero-initialized as mandated by this function.
             // * The strings and node options are copied by this function, so we don't need to keep them alive.
@@ -347,8 +349,25 @@ impl<'a> NodeOptions<'a> {
                 &mut *rcl_context,
                 &rcl_node_options,
             )
-            .ok()?;
+            .ok()
         };
+
+        // The middleware starts with the first node, and everything below can
+        // fail and return early. `rcl_node_init` can also fail after that start:
+        // on Humble it creates the rosout publisher itself. An invalid name
+        // fails before the start, and a handler from then would be below the
+        // destructors of the middleware. So it must not use up a registration.
+        static ATEXIT_AFTER_INIT: Once = Once::new();
+        static ATEXIT_AFTER_ERROR: Once = Once::new();
+        match &init_result {
+            Ok(()) => process_exit::register_atexit_fallback(&ATEXIT_AFTER_INIT),
+            Err(RclrsError::RclError {
+                code: RclReturnCode::NodeInvalidName | RclReturnCode::NodeInvalidNamespace,
+                ..
+            }) => {}
+            Err(_) => process_exit::register_atexit_fallback(&ATEXIT_AFTER_ERROR),
+        }
+        init_result?;
 
         handle
             .initialized
@@ -376,6 +395,10 @@ impl<'a> NodeOptions<'a> {
                     .store(true, std::sync::atomic::Ordering::Release);
             }
         }
+
+        // Once more, because the rosout publisher can load more of the middleware.
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         let parameter = {
             let rcl_node = handle.rcl_node.lock().unwrap();

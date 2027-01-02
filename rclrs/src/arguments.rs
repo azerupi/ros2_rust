@@ -4,7 +4,7 @@ use std::{
     ptr::null_mut,
 };
 
-use crate::{error::*, rcl_bindings::*};
+use crate::{error::*, process_exit, rcl_bindings::*};
 
 /// Extract non-ROS arguments from program's input arguments.
 ///
@@ -59,6 +59,7 @@ pub fn extract_non_ros_args(
         c_args.as_ptr()
     };
 
+    let _gate = process_exit::enter()?;
     unsafe {
         // SAFETY: Getting a default value is always safe.
         let allocator = rcutils_get_default_allocator();

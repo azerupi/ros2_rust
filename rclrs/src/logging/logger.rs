@@ -5,6 +5,7 @@ use std::{
 };
 
 use crate::{
+    process_exit,
     rcl_bindings::{rcutils_logging_set_default_logger_level, rcutils_logging_set_logger_level},
     LogParams, LogSeverity, LoggerName, RclrsError, ToLogParams, ToResult, ENTITY_LIFECYCLE_MUTEX,
     LOGGING_SEVERITY_LOCK,
@@ -80,6 +81,9 @@ impl Logger {
     /// Set the severity level of the default logger which acts as the root ancestor
     /// of all other loggers.
     pub fn set_default_level(severity: LogSeverity) {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return;
+        };
         // SAFETY: The preconditions are:
         // - the severity level is a valid value, which is guaranteed by the rigid enum definition
         // - not thread-safe, so we lock the global mutex and the severity lock before calling this
@@ -98,6 +102,7 @@ impl Logger {
 /// sets the level of a named logger must use this function, because it takes the
 /// locks that keep the map safe to read from other threads.
 pub(crate) fn set_logger_level(c_name: &CStr, severity: LogSeverity) -> Result<(), RclrsError> {
+    let _gate = process_exit::enter()?;
     let _lifecycle = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
     let _severity = LOGGING_SEVERITY_LOCK.write().unwrap();
 

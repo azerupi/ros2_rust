@@ -2,13 +2,14 @@ use std::{
     borrow::Cow,
     ffi::{CStr, CString},
     marker::PhantomData,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Once},
 };
 
 use rosidl_runtime_rs::{Message, RmwMessage};
 
 use crate::{
     error::{RclrsError, ToResult},
+    process_exit,
     qos::QoSProfile,
     rcl_bindings::*,
     IntoPrimitiveOptions, Node, Promise, ENTITY_LIFECYCLE_MUTEX,
@@ -35,6 +36,9 @@ pub(crate) struct PublisherHandle {
 
 impl Drop for PublisherHandle {
     fn drop(&mut self) {
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
         let mut rcl_node = self.node.handle().rcl_node.lock().unwrap();
         let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
         // SAFETY: The entity lifecycle mutex is locked to protect against the risk of
@@ -48,6 +52,9 @@ impl Drop for PublisherHandle {
 // Functions shared between normal and dynamic publishers
 impl PublisherHandle {
     pub(crate) fn topic_name(&self) -> String {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return String::new();
+        };
         // SAFETY: No preconditions for the functions called.
         // The unsafe variables created get converted to safe types before being returned
         unsafe {
@@ -61,6 +68,7 @@ impl PublisherHandle {
 
     /// Returns the number of subscriptions of the publisher.
     pub(crate) fn get_subscription_count(&self) -> Result<usize, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut subscription_count = 0;
         // SAFETY: No preconditions for the function called.
         unsafe {
@@ -148,6 +156,7 @@ where
         publisher_options.qos = qos.into();
 
         {
+            let _gate = process_exit::enter()?;
             let rcl_node = node.handle().rcl_node.lock().unwrap();
             let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
             unsafe {
@@ -167,6 +176,9 @@ where
                 .ok()?;
             }
         }
+
+        static ATEXIT_ONCE: Once = Once::new();
+        process_exit::register_atexit_fallback(&ATEXIT_ONCE);
 
         Ok(Arc::new(Self {
             type_support_ptr,
@@ -220,6 +232,7 @@ where
     /// [1]: https://github.com/ros2/ros2/issues/255
     pub fn publish<'a, M: MessageCow<'a, T>>(&self, message: M) -> Result<(), RclrsError> {
         let rmw_message = T::into_rmw_message(message.into_cow());
+        let _gate = process_exit::enter()?;
         let rcl_publisher = &mut *self.handle.rcl_publisher.lock().unwrap();
         unsafe {
             // SAFETY: The message type is guaranteed to match the publisher type by the type system.
@@ -270,6 +283,7 @@ where
     // - What happens when only *some* subscribers are local?
     // - What QOS settings are required exactly? https://cyclonedds.io/docs/cyclonedds/latest/shared_memory.html
     pub fn borrow_loaned_message(&self) -> Result<LoanedMessage<'_, T>, RclrsError> {
+        let _gate = process_exit::enter()?;
         let mut msg_ptr = std::ptr::null_mut();
         unsafe {
             // SAFETY: msg_ptr contains a null ptr as expected by this function.
@@ -288,6 +302,9 @@ where
 
     /// Returns true if message loans are possible, false otherwise.
     pub fn can_loan_messages(&self) -> bool {
+        let Some(_gate) = process_exit::enter_or_park() else {
+            return false;
+        };
         unsafe { rcl_publisher_can_loan_messages(&*self.handle.rcl_publisher.lock().unwrap()) }
     }
 }
