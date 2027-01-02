@@ -1661,4 +1661,51 @@ mod tests {
 
         Ok(())
     }
+
+    /// Creating a node can still fail after rcl has initialized it, for example
+    /// when one of its parameter services is remapped to a name that is too long
+    /// for the middleware. If the executor is already gone, nothing else keeps
+    /// the node alive, so the failed call also has to finalize it.
+    #[test]
+    fn failed_node_creation_returns_without_an_executor() {
+        let (sender, receiver) = std::sync::mpsc::channel();
+
+        // Use a separate thread, so that a deadlock fails the test instead of
+        // blocking it forever.
+        std::thread::spawn(move || {
+            let executor = Context::default().create_basic_executor();
+            let commands = std::sync::Arc::clone(executor.commands());
+            drop(executor);
+
+            let too_long = "a".repeat(300);
+            let result = commands.create_node("failing_node".arguments([
+                "--ros-args".to_owned(),
+                "-r".to_owned(),
+                format!("/failing_node/describe_parameters:=/{too_long}"),
+            ]));
+
+            // The failure must not affect other nodes of the same context.
+            let next_result = commands.create_node("next_node");
+
+            sender
+                .send((result.map(drop), next_result.map(drop)))
+                .unwrap();
+        });
+
+        let (result, next_result) = receiver
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("creating the node panicked or did not return");
+
+        assert!(
+            matches!(
+                result,
+                Err(RclrsError::RclError {
+                    code: RclReturnCode::ServiceNameInvalid,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        next_result.unwrap();
+    }
 }

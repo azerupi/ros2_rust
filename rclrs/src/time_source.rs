@@ -1,6 +1,6 @@
 use crate::{
     clock::{Clock, ClockSource, ClockType},
-    IntoPrimitiveOptions, Node, NodeState, QoSProfile, ReadOnlyParameter, Subscription,
+    IntoPrimitiveOptions, Node, NodeState, QoSProfile, RclrsError, ReadOnlyParameter, Subscription,
     QOS_PROFILE_CLOCK,
 };
 use ros_env::rosgraph_msgs::msg::Clock as ClockMsg;
@@ -86,20 +86,25 @@ impl TimeSource {
 
     /// Attaches the given node to to the `TimeSource`, using its interface to read the
     /// `use_sim_time` parameter and create the clock subscription.
-    pub(crate) fn attach_node(&self, node: &Node) {
+    ///
+    /// Both can fail because of the ROS arguments of the node. They can give
+    /// `use_sim_time` a value that is not a boolean, or remap `/clock` to an
+    /// invalid topic name.
+    pub(crate) fn attach_node(&self, node: &Node) -> Result<(), RclrsError> {
         // TODO(luca) Make this parameter editable and register a parameter callback
         // that calls set_ros_time(bool) once parameter callbacks are implemented.
         let param = node
             .declare_parameter("use_sim_time")
             .default(false)
-            .read_only()
-            .unwrap();
+            .read_only()?;
         *self.node.lock().unwrap() = Arc::downgrade(node);
-        self.set_ros_time_enable(param.get());
+        self.set_ros_time_enable(param.get())?;
         *self.use_sim_time.lock().unwrap() = Some(param);
+
+        Ok(())
     }
 
-    fn set_ros_time_enable(&self, enable: bool) {
+    fn set_ros_time_enable(&self, enable: bool) -> Result<(), RclrsError> {
         if matches!(self.requested_clock_type, ClockType::RosTime) {
             let mut clock = self.clock.write().unwrap();
             if enable && matches!(clock.clock_type(), ClockType::SystemTime) {
@@ -109,7 +114,7 @@ impl TimeSource {
                 }
                 *clock = new_clock;
                 *self.clock_source.lock().unwrap() = Some(clock_source);
-                *self.clock_subscription.lock().unwrap() = Some(self.create_clock_sub());
+                *self.clock_subscription.lock().unwrap() = Some(self.create_clock_sub()?);
             }
             if !enable && matches!(clock.clock_type(), ClockType::RosTime) {
                 *clock = Clock::system();
@@ -117,16 +122,17 @@ impl TimeSource {
                 *self.clock_subscription.lock().unwrap() = None;
             }
         }
+
+        Ok(())
     }
 
     fn update_clock(clock: &mut ClockSource, nanoseconds: i64) {
         clock.set_ros_time_override(nanoseconds);
     }
 
-    fn create_clock_sub(&self) -> Subscription<ClockMsg> {
+    fn create_clock_sub(&self) -> Result<Subscription<ClockMsg>, RclrsError> {
         let clock = self.clock_source.clone();
         let last_received_time = self.last_received_time.clone();
-        // Safe to unwrap since the function will only fail if invalid arguments are provided
         self.node
             .lock()
             .unwrap()
@@ -143,7 +149,6 @@ impl TimeSource {
                     }
                 },
             )
-            .unwrap()
     }
 }
 
@@ -179,5 +184,57 @@ mod tests {
             .unwrap();
         // Default sim time value should be 0 (no message received)
         assert_eq!(node.get_clock().now().nsec, 0);
+    }
+
+    /// `use_sim_time` is a boolean. The command line can give it another type,
+    /// which must not panic or make the context unusable for other nodes.
+    #[test]
+    fn use_sim_time_with_wrong_type_is_an_error() {
+        let executor = Context::default().create_basic_executor();
+
+        let result = executor
+            .create_node("wrong_sim_time_type".arguments(["--ros-args", "-p", "use_sim_time:=5"]))
+            .map(drop);
+
+        assert!(
+            matches!(
+                result,
+                Err(RclrsError::ParameterDeclarationError(
+                    DeclarationError::OverrideValueTypeMismatch
+                ))
+            ),
+            "{result:?}"
+        );
+        executor.create_node("node_after_wrong_type").unwrap();
+    }
+
+    /// With simulated time the node subscribes to `/clock`. That fails when the
+    /// topic is remapped to a name that is too long for the middleware.
+    #[test]
+    fn clock_remapped_to_invalid_topic_is_an_error() {
+        let executor = Context::default().create_basic_executor();
+
+        let too_long = "a".repeat(300);
+        let result = executor
+            .create_node("invalid_clock_topic".arguments([
+                "--ros-args".to_owned(),
+                "-p".to_owned(),
+                "use_sim_time:=true".to_owned(),
+                "-r".to_owned(),
+                format!("/clock:=/{too_long}"),
+            ]))
+            .map(drop);
+
+        assert!(
+            matches!(
+                result,
+                Err(RclrsError::RclError {
+                    code: RclReturnCode::TopicNameInvalid,
+                    ..
+                })
+            ),
+            "{result:?}"
+        );
+        executor.create_node("node_after_invalid_clock").unwrap();
     }
 }
