@@ -20,12 +20,12 @@
 //!   `max_blocking_time`) is still inside middleware code would reintroduce
 //!   use-after-free. The only exception is an `exit` from inside of an FFI
 //!   call, see [`EXIT_INSIDE_CALL`].
-//! - Once all calls have finished, the hook finalizes the nodes that are still
-//!   alive, if the middleware is Fast DDS. It has threads of its own, which the
-//!   gate cannot stop. Fast DDS 3 crashes when its discovery thread handles
-//!   another process that joins while the static destructors run. Finalizing the
-//!   last node of a context destroys the DDS participant, and with it those
-//!   threads.
+//! - Once all calls have finished, the hook stops the threads of the middleware,
+//!   which the gate cannot do. They handle messages of other processes, such as
+//!   a node that joins. If one arrives while the static destructors run, they
+//!   use static data that is already destroyed, or even run code of a library
+//!   that `rmw_implementation` has already unloaded. See
+//!   [`stop_middleware_threads`].
 //! - On Linux (glibc) and macOS, the hook is registered on the main thread's
 //!   TLS destructor list from an initializer section (`.init_array` /
 //!   `__DATA,__mod_init_func`), because libc runs exiting-thread TLS
@@ -110,6 +110,13 @@ static ACTIVE_WAIT_SETS: Mutex<Vec<Weak<ExitWakeup>>> = Mutex::new(Vec::new());
 /// are left at process exit. The list owns its entries, because a `NodeHandle`
 /// that is dropped after exit has started leaves the finalizing to the hook.
 static LIVE_NODES: Mutex<Vec<LiveNode>> = Mutex::new(Vec::new());
+
+/// Contexts that have been initialized and not yet finalized.
+///
+/// Works like [`LIVE_NODES`]. A context is normally removed by the `Drop` impl
+/// of [`LiveContext`][crate::context::LiveContext], and by `quiesce_for_exit`
+/// if it is left at process exit.
+static LIVE_CONTEXTS: Mutex<Vec<Arc<Mutex<rcl_context_t>>>> = Mutex::new(Vec::new());
 
 thread_local! {
     /// Re-entrancy depth of active [`MiddlewareGuard`]s on the current thread.
@@ -445,35 +452,103 @@ pub(crate) fn take_live_node(rcl_node: &Arc<Mutex<rcl_node_t>>) -> Option<LiveNo
     Some(nodes.swap_remove(index))
 }
 
-/// Returns `true` if the middleware needs its nodes finalized before the static
-/// destructors run.
+/// Registers an initialized context, so that it is shut down at process exit if
+/// it is still alive.
 ///
-/// Only Fast DDS is known to need it. `rmw_zenoh_cpp` must not get the calls:
-/// Zenoh aborts the process if its API is used from an `atexit` handler.
-fn rmw_needs_finalized_nodes() -> bool {
+/// Caller must hold a [`MiddlewareGuard`].
+pub(crate) fn register_live_context(rcl_context: Arc<Mutex<rcl_context_t>>) {
+    LIVE_CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(rcl_context);
+}
+
+/// Removes a context from the list of live contexts. The caller has to finalize
+/// it.
+///
+/// Caller must hold a [`MiddlewareGuard`].
+pub(crate) fn unregister_live_context(rcl_context: &Arc<Mutex<rcl_context_t>>) {
+    LIVE_CONTEXTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|context| !Arc::ptr_eq(context, rcl_context));
+}
+
+/// Stops the threads that the middleware runs for the nodes and contexts that
+/// are still alive at process exit.
+///
+/// How to do that depends on the middleware:
+///
+/// - With DDS, the threads belong to the participant, which represents the
+///   process on the network. Creating the first node of a context creates it,
+///   and finalizing the last one destroys it.
+/// - With Zenoh, they belong to the session. It is opened with the context, even
+///   if that never gets a node, and only `rcl_shutdown` closes it.
+///
+/// Must only be called by the exit hook, after all in-flight middleware calls
+/// have finished. Publishers and other entities may still exist. Nothing uses
+/// them anymore, because the gate is closed.
+fn stop_middleware_threads() {
+    let nodes = std::mem::take(&mut *LIVE_NODES.lock().unwrap_or_else(|e| e.into_inner()));
+    let contexts = std::mem::take(&mut *LIVE_CONTEXTS.lock().unwrap_or_else(|e| e.into_inner()));
+    if contexts.is_empty() {
+        return;
+    }
+
+    let rmw_identifier = rmw_identifier();
+
+    // On Windows, the exit hook can run while the process holds the lock that a
+    // new thread needs to start, so waiting for a thread could block forever.
+    if cfg!(windows) {
+        if rmw_identifier.starts_with(b"rmw_fastrtps") {
+            nodes.iter().for_each(LiveNode::finalize);
+        }
+        return;
+    }
+
+    // The thread-local data of the exiting thread can already be destroyed.
+    // Zenoh needs it and aborts the process without it, so use a new thread.
+    let thread = std::thread::Builder::new().spawn(move || {
+        if rmw_identifier == b"rmw_zenoh_cpp" {
+            contexts.iter().for_each(shut_down_context);
+        } else {
+            nodes.iter().for_each(LiveNode::finalize);
+        }
+    });
+
+    // Without a thread there is nothing left to try. Exiting still works most of
+    // the time.
+    if let Ok(thread) = thread {
+        let _ = thread.join();
+    }
+}
+
+/// Returns the name of the middleware in use, or an empty string.
+fn rmw_identifier() -> &'static [u8] {
     // SAFETY: No preconditions for this function.
     let identifier = unsafe { rmw_get_implementation_identifier() };
     if identifier.is_null() {
-        return false;
+        return b"";
     }
     // SAFETY: A non-null identifier is a static null-terminated string.
-    let identifier = unsafe { CStr::from_ptr(identifier) };
-    identifier.to_bytes().starts_with(b"rmw_fastrtps")
+    unsafe { CStr::from_ptr(identifier) }.to_bytes()
 }
 
-/// Finalizes all nodes that are still alive at process exit, and with them the
-/// threads that the middleware runs for them.
+/// Shuts down a context, without finalizing it.
 ///
-/// Must only be called by the exit hook, after all in-flight middleware calls
-/// have finished. Publishers and other entities of these nodes may still exist.
-/// Nothing uses them anymore, because the gate is closed.
-fn finalize_live_nodes() {
-    let nodes = std::mem::take(&mut *LIVE_NODES.lock().unwrap_or_else(|e| e.into_inner()));
-    if nodes.is_empty() || !rmw_needs_finalized_nodes() {
-        return;
-    }
-    for node in nodes {
-        node.finalize();
+/// Must only be called for the exit hook, see [`stop_middleware_threads`].
+fn shut_down_context(rcl_context: &Arc<Mutex<rcl_context_t>>) {
+    let mut rcl_context = rcl_context.lock().unwrap_or_else(|e| e.into_inner());
+    let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+
+    // SAFETY: The context is initialized. The entity lifecycle mutex protects
+    // the global state of the rmw.
+    unsafe {
+        if rcl_context_is_valid(&*rcl_context) {
+            rcl_shutdown(&mut *rcl_context);
+        }
     }
 }
 
@@ -577,10 +652,10 @@ fn quiesce_for_exit() {
     }
     drop(lock);
 
-    // A call that never returns may be using the nodes or hold their locks, so
-    // they have to be left alone.
+    // A call that never returns may be using the nodes and contexts or hold
+    // their locks, so they have to be left alone.
     if !EXIT_INSIDE_CALL.load(Ordering::SeqCst) {
-        finalize_live_nodes();
+        stop_middleware_threads();
     }
 
     let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
