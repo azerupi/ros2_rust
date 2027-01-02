@@ -18,7 +18,8 @@
 //!   intentionally no timeout on this wait: returning early while a blocking
 //!   call (such as a reliable `KEEP_ALL` `rcl_publish` hitting
 //!   `max_blocking_time`) is still inside middleware code would reintroduce
-//!   use-after-free.
+//!   use-after-free. The only exception is an `exit` from inside of an FFI
+//!   call, see [`EXIT_INSIDE_CALL`].
 //! - Once all calls have finished, the hook finalizes the nodes that are still
 //!   alive, if the middleware is Fast DDS. It has threads of its own, which the
 //!   gate cannot stop. Fast DDS 3 crashes when its discovery thread handles
@@ -51,7 +52,7 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, Condvar, Mutex, Once, Weak,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -72,6 +73,21 @@ static EXIT_INITIATED: AtomicBool = AtomicBool::new(false);
 /// Set once `quiesce_for_exit` has woken all wait sets and observed zero
 /// in-flight FFI calls.
 static QUIESCED: AtomicBool = AtomicBool::new(false);
+
+/// Set when a thread calls `exit` while it is inside of an FFI call.
+///
+/// Middleware can do that itself. Fast DDS calls `exit(1)` if the domain ID is
+/// too high, in the middle of `rcl_node_init`. Such a call never returns, so
+/// the locks that `rclrs` holds around it (such as `ENTITY_LIFECYCLE_MUTEX`)
+/// are never released. Other in-flight calls may wait for these locks forever,
+/// so the exiting thread must not wait forever for those calls.
+static EXIT_INSIDE_CALL: AtomicBool = AtomicBool::new(false);
+
+/// How long to wait for other in-flight FFI calls if [`EXIT_INSIDE_CALL`] is set.
+///
+/// This is long enough for calls that do not wait for a lock. `rcl_wait` is
+/// woken up, and `rcl_publish` blocks for 100 ms by default.
+const EXIT_INSIDE_CALL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// Non-zero OS thread identifier of the thread running `quiesce_for_exit`.
 ///
@@ -143,10 +159,7 @@ impl Drop for MiddlewareGuard {
 #[inline]
 fn release_one() {
     let prev = STATE.fetch_sub(1, Ordering::SeqCst);
-    // Notify on `1 -> 0` (normal case: exiting thread holds 0 guards) and
-    // `2 -> 1` (exiting thread itself holds 1 guard, e.g., panic hook calling
-    // `std::process::exit` while inside a guarded section).
-    if (prev & EXITING_BIT != 0) && (prev & IN_FLIGHT_MASK) <= 2 {
+    if (prev & EXITING_BIT != 0) && (prev & IN_FLIGHT_MASK) == 1 {
         keep_exit_hook_linked();
         let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         QUIESCE_CV.notify_all();
@@ -484,9 +497,17 @@ pub(crate) fn register_atexit_fallback(once: &'static Once) {
 
 fn quiesce_for_exit() {
     let this_thread = current_os_thread_id();
+    let is_inside_call = NESTED_DEPTH.with(|depth| depth.get() > 0);
+    if is_inside_call {
+        EXIT_INSIDE_CALL.store(true, Ordering::SeqCst);
+    }
+
     if EXIT_INITIATED.swap(true, Ordering::AcqRel) {
         if EXITING_THREAD_ID.load(Ordering::Acquire) == this_thread {
             return;
+        }
+        if is_inside_call {
+            give_up_call();
         }
         let mut lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         while !QUIESCED.load(Ordering::Acquire) {
@@ -521,27 +542,58 @@ fn quiesce_for_exit() {
     };
     for wakeup in wakeups {
         wakeup.trigger_for_exit();
+        // If this is the last reference, dropping it would take
+        // `ENTITY_LIFECYCLE_MUTEX`, which this thread may already hold.
+        std::mem::forget(wakeup);
+    }
+
+    if is_inside_call {
+        give_up_call();
     }
 
     // Wait until every other thread's in-flight middleware FFI call has
-    // returned. If the exiting thread itself currently holds an outer guard
-    // (e.g., a panic hook called `std::process::exit()` inside a guarded
-    // section before unwinding), do not wait on our own count of 1.
-    let self_held = usize::from(NESTED_DEPTH.with(|depth| depth.get() > 0));
+    // returned, or for a limited time if some of them may never return. That
+    // can also turn out while waiting, if another thread calls `exit` too.
+    let mut deadline = None;
     let mut lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    while (STATE.load(Ordering::SeqCst) & IN_FLIGHT_MASK) > self_held {
-        lock = QUIESCE_CV.wait(lock).unwrap_or_else(|e| e.into_inner());
+    while STATE.load(Ordering::SeqCst) & IN_FLIGHT_MASK > 0 {
+        if !EXIT_INSIDE_CALL.load(Ordering::SeqCst) {
+            lock = QUIESCE_CV.wait(lock).unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+
+        let now = Instant::now();
+        let deadline = *deadline.get_or_insert(now + EXIT_INSIDE_CALL_TIMEOUT);
+        if now >= deadline {
+            break;
+        }
+
+        let waited = QUIESCE_CV.wait_timeout(lock, deadline - now);
+        lock = waited.unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(lock);
 
-    // If this thread is itself inside a middleware call, that call may be using
-    // the nodes or hold their locks, so they have to be left alone.
-    if self_held == 0 {
+    // A call that never returns may be using the nodes or hold their locks, so
+    // they have to be left alone.
+    if !EXIT_INSIDE_CALL.load(Ordering::SeqCst) {
         finalize_live_nodes();
     }
 
     let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     QUIESCED.store(true, Ordering::Release);
+    QUIESCE_CV.notify_all();
+}
+
+/// Stops counting the FFI call that the current thread is inside of.
+///
+/// Only for a thread that has called `exit`. It never returns to that call, so
+/// its [`MiddlewareGuard`] is never dropped and nobody should wait for it.
+fn give_up_call() {
+    STATE.fetch_sub(1, Ordering::SeqCst);
+
+    // Always notify, because the waiting thread also has to see
+    // `EXIT_INSIDE_CALL`.
+    let _lock = QUIESCE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     QUIESCE_CV.notify_all();
 }
 
@@ -699,3 +751,111 @@ mod platform {
 }
 
 use platform::{atexit, current_os_thread_id, keep_exit_hook_linked};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::*;
+    use ros_env::example_interfaces::msg::Empty;
+    use std::{
+        process::{Command, Stdio},
+        thread,
+    };
+
+    const CHILD_ENV: &str = "RCLRS_EXIT_UNIT_TEST_CHILD";
+    const EXIT_CODE: i32 = 42;
+
+    /// Runs the test with this name again in its own process, which has to end by itself with
+    /// [`EXIT_CODE`]. Returns `false` in that process, so that it can go on with the scenario.
+    fn exits_in_child_process(test_name: &str) -> bool {
+        if std::env::var_os(CHILD_ENV).is_some() {
+            return false;
+        }
+
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test_name])
+            .env(CHILD_ENV, "1")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("the process did not exit");
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        assert_eq!(status.code(), Some(EXIT_CODE), "{status}");
+        true
+    }
+
+    /// Starts a thread that is inside of a middleware call most of the time.
+    fn create_publishers_in_background() {
+        let executor = Context::default().create_basic_executor();
+        let node = executor.create_node("exit_inside_call").unwrap();
+
+        thread::spawn(move || {
+            let _executor = executor;
+            loop {
+                let _ = node.create_publisher::<Empty>("exit_inside_call");
+            }
+        });
+    }
+
+    /// Fast DDS calls `exit` itself if the domain ID is too high, while `rclrs` creates a node and
+    /// holds its lifecycle lock. The other thread waits for that lock inside of its own call.
+    #[test]
+    fn exit_inside_call_while_others_wait_for_its_lock() {
+        let name = "process_exit::tests::exit_inside_call_while_others_wait_for_its_lock";
+        if exits_in_child_process(name) {
+            return;
+        }
+
+        create_publishers_in_background();
+        let _gate = enter().unwrap();
+        let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        std::process::exit(EXIT_CODE);
+    }
+
+    /// Same as above, but another thread has already started to end the process, and waits for the
+    /// call to return.
+    #[test]
+    fn exit_inside_call_while_process_exits() {
+        let name = "process_exit::tests::exit_inside_call_while_process_exits";
+        if exits_in_child_process(name) {
+            return;
+        }
+
+        create_publishers_in_background();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let _gate = enter().unwrap();
+            let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+            sender.send(()).unwrap();
+            while !is_exiting() {
+                thread::yield_now();
+            }
+
+            // Not `exit`, because it is undefined what happens if two threads call it. This is what
+            // it would run.
+            quiesce_for_exit();
+            loop {
+                thread::park();
+            }
+        });
+        receiver.recv().unwrap();
+        thread::sleep(Duration::from_millis(50));
+
+        std::process::exit(EXIT_CODE);
+    }
+}
