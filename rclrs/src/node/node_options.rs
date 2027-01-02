@@ -11,8 +11,8 @@ use crate::{
     process_exit::{self, LiveNode},
     rcl_bindings::*,
     ClockType, ExecutorCommands, GuardCondition, Logger, Node, NodeHandle, NodeState,
-    ParameterInterface, QoSProfile, RclrsError, TimeSource, ToResult, ENTITY_LIFECYCLE_MUTEX,
-    QOS_PROFILE_CLOCK,
+    ParameterInterface, QoSProfile, RclReturnCode, RclrsError, TimeSource, ToResult,
+    ENTITY_LIFECYCLE_MUTEX, QOS_PROFILE_CLOCK,
 };
 
 /// This trait helps to build [`NodeOptions`] which can be passed into
@@ -333,16 +333,19 @@ impl<'a> NodeOptions<'a> {
 
         // The middleware starts with the first node, and everything below can
         // fail and return early. `rcl_node_init` can also fail after that start:
-        // on Humble it creates the rosout publisher itself. An error can just as
-        // well come before the start, for example for an invalid name, so it must
-        // not use up the registration for the nodes that follow.
+        // on Humble it creates the rosout publisher itself. An invalid name
+        // fails before the start, and a handler from then would be below the
+        // destructors of the middleware. So it must not use up a registration.
         static ATEXIT_AFTER_INIT: Once = Once::new();
         static ATEXIT_AFTER_ERROR: Once = Once::new();
-        process_exit::register_atexit_fallback(if init_result.is_ok() {
-            &ATEXIT_AFTER_INIT
-        } else {
-            &ATEXIT_AFTER_ERROR
-        });
+        match &init_result {
+            Ok(()) => process_exit::register_atexit_fallback(&ATEXIT_AFTER_INIT),
+            Err(RclrsError::RclError {
+                code: RclReturnCode::NodeInvalidName | RclReturnCode::NodeInvalidNamespace,
+                ..
+            }) => {}
+            Err(_) => process_exit::register_atexit_fallback(&ATEXIT_AFTER_ERROR),
+        }
         init_result?;
 
         handle
