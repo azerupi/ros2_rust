@@ -17,6 +17,9 @@ pub struct Program {
     /// Return from `main` after this many milliseconds, while the threads still run.
     #[serde(default)]
     pub leave: Option<u16>,
+    /// Chance in percent that a call to rcl returns an error instead of running.
+    #[serde(default)]
+    pub faults: u8,
     /// Another process that comes and goes while this one runs.
     #[serde(default)]
     pub peer: Option<Box<Peer>>,
@@ -462,6 +465,8 @@ pub struct Features {
     pub peer: bool,
     /// A domain that does not exist. Creating a node in it ends the process.
     pub domain: bool,
+    /// Calls to `rcl` that return errors.
+    pub faults: bool,
 }
 
 /// A small xorshift generator. The same seed always gives the same program.
@@ -922,6 +927,7 @@ impl Program {
             parallel_teardown: random.below(3) == 0,
             delay: [(0, 1), (5, 1000), (5, 5000), (30, 1000), (50, 200)][random.below(5) as usize],
             leave: None,
+            faults: 0,
             peer: None,
         };
 
@@ -1068,6 +1074,10 @@ impl Program {
                 }
                 _ => {}
             }
+        }
+        if features.faults {
+            // With many errors nothing works anymore, with few the rare calls never fail.
+            program.faults = [1, 3, 10, 30][random.below(4) as usize];
         }
         if features.peer && random.below(4) == 0 {
             // Without the steps that are known to crash, because those crashes say nothing about

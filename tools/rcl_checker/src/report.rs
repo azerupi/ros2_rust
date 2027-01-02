@@ -21,7 +21,11 @@ pub struct Config {
     pub delay_percent: u64,
     /// Longest delay in microseconds.
     pub delay_max_us: u64,
-    /// Seed for the delays.
+    /// Chance in percent that a call returns an error instead of running.
+    pub fail_percent: u64,
+    /// Only let these functions fail. Empty for all of them.
+    pub fail_only: Vec<String>,
+    /// Seed for the delays and errors.
     pub seed: u64,
 }
 
@@ -35,6 +39,10 @@ pub fn config() -> &'static Config {
             log_file: std::env::var("RCL_CHECKER_LOG").ok(),
             delay_percent: number("RCL_CHECKER_DELAY_PERCENT").unwrap_or(0),
             delay_max_us: number("RCL_CHECKER_DELAY_MAX_US").unwrap_or(500),
+            fail_percent: number("RCL_CHECKER_FAIL_PERCENT").unwrap_or(0),
+            fail_only: std::env::var("RCL_CHECKER_FAIL_ONLY")
+                .map(|names| names.split(',').map(str::to_owned).collect())
+                .unwrap_or_default(),
             seed: number("RCL_CHECKER_SEED").unwrap_or(1),
         }
     })
@@ -81,7 +89,7 @@ pub fn summary(calls: u64, objects: u64) {
     emit(&text);
 }
 
-fn emit(text: &str) {
+pub fn emit(text: &str) {
     let file = config()
         .log_file
         .as_ref()

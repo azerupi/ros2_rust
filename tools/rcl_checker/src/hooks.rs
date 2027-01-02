@@ -46,6 +46,9 @@ macro_rules! hook {
                 unsafe { std::mem::transmute(real) };
             let $call = Call::new(stringify!($name));
             let call = $before;
+            if let Some(error) = call.fault() {
+                return error;
+            }
             let result = call.run(|| unsafe { real($($arg),*) });
             $(
                 let $ret = result as i32;

@@ -21,7 +21,9 @@ Every process prints a summary when it exits. A process that crashes prints no s
 |---|---|---|
 | `RCL_CHECKER_DELAY_PERCENT` | 0 | Chance that a call is delayed, which makes races more likely |
 | `RCL_CHECKER_DELAY_MAX_US` | 500 | Longest delay in microseconds |
-| `RCL_CHECKER_SEED` | 1 | Seed of the delays. The same seed does not repeat the same thread schedule |
+| `RCL_CHECKER_FAIL_PERCENT` | 0 | Chance that a call returns an error instead of running |
+| `RCL_CHECKER_FAIL_ONLY` | see `can_fail` in `src/state.rs` | Comma-separated functions that may fail |
+| `RCL_CHECKER_SEED` | 1 | Seed of the delays and errors. The same seed does not repeat the same thread schedule |
 | `RCL_CHECKER_LOG` | stderr | File that the reports are appended to |
 | `RCL_CHECKER_ALLOW_DEBUGGER` | 0 | Set to 1 to let a debugger attach that is not a parent of the process |
 | `RCL_CHECKER_ABORT` | 0 | Set to 1 to abort on a violation, for a debugger or a core dump |

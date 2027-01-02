@@ -1,6 +1,6 @@
 //! Tracks the `rcl` objects of the process and who is using them.
 
-use crate::report::{config, report, violation};
+use crate::report::{config, emit, report, violation};
 use std::{
     backtrace::Backtrace,
     cell::Cell,
@@ -306,6 +306,46 @@ impl Call {
         self
     }
 
+    /// Chooses whether this call returns an error instead of running, and which one.
+    ///
+    /// Only calls that come straight from `rclrs` fail. What `rcl` does with errors of its own
+    /// functions is not tested here.
+    pub fn fault(&self) -> Option<usize> {
+        let config = config();
+        if config.fail_percent == 0 || DEPTH.get() != 1 {
+            return None;
+        }
+        let is_chosen = if config.fail_only.is_empty() {
+            can_fail(self.function)
+        } else {
+            config.fail_only.iter().any(|name| name == self.function)
+        };
+        if !is_chosen || (random() >> 8) % 100 >= config.fail_percent {
+            return None;
+        }
+
+        // This one returns a pointer, which is null if it fails.
+        if self.function == "rcl_action_accept_new_goal" {
+            emit(&format!("injected: {} returns null\n", self.function));
+            return Some(0);
+        }
+
+        // RCL_RET_ERROR and RCL_RET_BAD_ALLOC, which every function can return.
+        let mut errors = vec![1, 10];
+        // There was nothing to take after all. The rmw may wake up for nothing. The one for
+        // actions is 4201 since Kilted.
+        errors.extend(match self.function {
+            "rcl_take" | "rcl_take_serialized_message" | "rcl_take_loaned_message" => Some(401),
+            "rcl_take_response" | "rcl_take_response_with_info" => Some(501),
+            "rcl_take_request" | "rcl_take_request_with_info" => Some(601),
+            name if name.starts_with("rcl_action_take_") => Some(2201),
+            _ => None,
+        });
+        let error = errors[(random() >> 8) as usize % errors.len()];
+        emit(&format!("injected: {} returns {error}\n", self.function));
+        Some(error)
+    }
+
     /// Runs the real function, after a random delay that gives other threads time to conflict.
     pub fn run(&self, real: impl FnOnce() -> usize) -> usize {
         // Without resources there is nothing that another thread could conflict with.
@@ -505,21 +545,58 @@ pub fn watch_exit() {
     });
 }
 
-fn delay() {
-    let config = config();
-    if config.delay_percent == 0 {
-        return;
-    }
+/// Whether a function can fail although its arguments are valid, and the program can go on.
+fn can_fail(function: &str) -> bool {
+    // These only check their arguments. Skipping the ones that release something also leaves
+    // objects behind that the caller can do nothing about.
+    let only_checks_arguments = [
+        "_fini",
+        "_fini_publisher_for_node",
+        "_remove_jump_callback",
+        "_ros_time_override",
+        "_wait_set_clear",
+    ];
+    let prefixes = [
+        "rcl_return_loaned_message",
+        // Fail if the wait set is full, which is the result of a failed resize.
+        "rcl_wait_set_add_",
+        "rcutils_",
+    ];
+    // rclrs panics if these fail, because its functions that use them do not return a result.
+    let panics = [
+        "rcl_init_options_init",
+        "rcl_init",
+        "rcl_clock_init",
+        "rcl_wait_set_init",
+    ];
+    !only_checks_arguments
+        .iter()
+        .any(|end| function.ends_with(end))
+        && !prefixes.iter().any(|start| function.starts_with(start))
+        && !panics.contains(&function)
+}
+
+/// A random number. Every thread has its own sequence.
+fn random() -> u64 {
     let mut x = RANDOM.get();
     if x == 0 {
         static THREADS: AtomicU64 = AtomicU64::new(1);
         let thread = THREADS.fetch_add(1, Ordering::Relaxed);
-        x = (config.seed.wrapping_add(thread)).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        x = (config().seed.wrapping_add(thread)).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
     }
     x ^= x << 13;
     x ^= x >> 7;
     x ^= x << 17;
     RANDOM.set(x);
+    x
+}
+
+fn delay() {
+    let config = config();
+    if config.delay_percent == 0 {
+        return;
+    }
+    let x = random();
     if (x >> 8) % 100 < config.delay_percent {
         let us = (x >> 20) % config.delay_max_us.max(1);
         std::thread::sleep(Duration::from_micros(us));

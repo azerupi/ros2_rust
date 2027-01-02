@@ -22,6 +22,12 @@ Some programs have a second process in the same ROS domain. It runs its own rand
 
 It looks for rule violations, crashes, hangs and panics inside of `rclrs`. Hangs need `gdb` to show where the threads wait. Use `--limit 3` to shorten a hang faster.
 
+## Errors on purpose
+
+`--with faults` makes 1 to 30% of the calls from `rclrs` to `rcl` return an error instead of running. That tests the code that handles errors, which otherwise hardly ever runs. Each finding lists the calls that failed in its `.txt`.
+
+Only functions that can fail with valid arguments are used, see `can_fail` in `rcl_checker/src/state.rs`. The others can be chosen by name with `RCL_CHECKER_FAIL_ONLY`, but then a finding may not be possible in reality. So look for a way to get the same error without this option before you report one.
+
 ## AddressSanitizer
 
 A use of freed memory often goes unnoticed, because the memory still looks right. AddressSanitizer reports it when it happens in code that was built with the checks. `asan.sh` runs the fuzzer with it:

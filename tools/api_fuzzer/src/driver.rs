@@ -66,6 +66,7 @@ pub fn run_once(settings: &Settings, program: &Program, job: usize, seed: u64) -
         .env("RCL_CHECKER_SEED", seed.to_string())
         .env("RCL_CHECKER_DELAY_PERCENT", program.delay.0.to_string())
         .env("RCL_CHECKER_DELAY_MAX_US", program.delay.1.to_string())
+        .env("RCL_CHECKER_FAIL_PERCENT", program.faults.to_string())
         .env("RCL_CHECKER_ALLOW_DEBUGGER", "1")
         .stderr(stderr)
         .spawn()

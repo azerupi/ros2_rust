@@ -21,7 +21,7 @@ api_fuzzer shrink <program> <text>   shorten a program that gives a finding with
 api_fuzzer count <program>           run a program 40 times and count the findings
 api_fuzzer show <seed>               print the program of a seed
 
-Options: --seconds <n> --jobs <n> --seed <n> --domain <n> --limit <n> --out <dir> --executable <path> --sanitizer <libasan.so> --without clock,level,panic,exit,peer --with elements,domain";
+Options: --seconds <n> --jobs <n> --seed <n> --domain <n> --limit <n> --out <dir> --executable <path> --sanitizer <libasan.so> --without clock,level,panic,exit,peer --with elements,domain,faults";
 
 fn main() {
     let mut words = Vec::new();
@@ -37,6 +37,7 @@ fn main() {
             elements: false,
             peer: true,
             domain: false,
+            faults: false,
         },
         first_domain: 101,
         executable: std::env::current_exe().unwrap(),
@@ -70,6 +71,7 @@ fn main() {
                 let list = value();
                 settings.features.elements = list.contains("elements");
                 settings.features.domain = list.contains("domain");
+                settings.features.faults = list.contains("faults");
             }
             _ => words.push(arg),
         }
