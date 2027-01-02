@@ -162,6 +162,10 @@ impl<'msg> DynamicSequenceElementMut<'msg> for DynamicBoundedStringMut<'msg> {
 
 unsafe impl<'msg> ProxyMut<'msg> for DynamicBoundedStringMut<'msg> {
     type Metadata = NonZeroUsize; // String upper bound
+    type Reborrowed<'a>
+        = DynamicBoundedStringMut<'a>
+    where
+        Self: 'a;
 
     fn size_in_memory(_: NonZeroUsize) -> usize {
         std::mem::size_of::<rosidl_runtime_rs::String>()
@@ -172,6 +176,13 @@ unsafe impl<'msg> ProxyMut<'msg> for DynamicBoundedStringMut<'msg> {
         Self {
             inner,
             upper_bound: string_upper_bound,
+        }
+    }
+
+    fn reborrow(&mut self) -> DynamicBoundedStringMut<'_> {
+        DynamicBoundedStringMut {
+            inner: &mut *self.inner,
+            upper_bound: self.upper_bound,
         }
     }
 }
@@ -222,6 +233,10 @@ impl<'msg> DynamicSequenceElementMut<'msg> for DynamicBoundedWStringMut<'msg> {
 
 unsafe impl<'msg> ProxyMut<'msg> for DynamicBoundedWStringMut<'msg> {
     type Metadata = NonZeroUsize; // String upper bound
+    type Reborrowed<'a>
+        = DynamicBoundedWStringMut<'a>
+    where
+        Self: 'a;
 
     fn size_in_memory(_: NonZeroUsize) -> usize {
         std::mem::size_of::<rosidl_runtime_rs::WString>()
@@ -232,6 +247,13 @@ unsafe impl<'msg> ProxyMut<'msg> for DynamicBoundedWStringMut<'msg> {
         Self {
             inner,
             upper_bound: string_upper_bound,
+        }
+    }
+
+    fn reborrow(&mut self) -> DynamicBoundedWStringMut<'_> {
+        DynamicBoundedWStringMut {
+            inner: &mut *self.inner,
+            upper_bound: self.upper_bound,
         }
     }
 }

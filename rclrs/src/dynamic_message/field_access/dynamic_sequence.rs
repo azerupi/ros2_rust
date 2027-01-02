@@ -85,8 +85,18 @@ pub unsafe trait ProxyMut<'msg> {
     type Metadata: 'msg + Copy;
     // How many bytes does each element take up in the underlying sequence?
     fn size_in_memory(metadata: Self::Metadata) -> usize;
+    // The same proxy type with a shorter lifetime.
+    type Reborrowed<'a>
+    where
+        Self: 'a;
     // This function is unsafe because the bytes must correspond to the proxied object.
     unsafe fn new(bytes: &'msg mut [u8], metadata: Self::Metadata) -> Self;
+    // Creates a proxy for the same object that borrows this proxy.
+    //
+    // Sequences hand out their elements this way and never as `&mut Self`. The lifetime
+    // 'msg covers the whole message, so safe code could move a `Self` out of the sequence
+    // with `std::mem::swap` and still use it after the sequence freed its elements.
+    fn reborrow(&mut self) -> Self::Reborrowed<'_>;
 }
 
 // ========================= Abstracting over proxy vs direct sequences =========================
@@ -95,7 +105,6 @@ pub unsafe trait ProxyMut<'msg> {
 #[doc(hidden)]
 pub trait InnerSequence<T: PartialEq>: PartialEq {
     fn as_slice(&self) -> &[T];
-    fn as_mut_slice(&mut self) -> &mut [T];
     // "Unchecked" means that it doesn't know about the upper bound of the sequence.
     fn resize_unchecked(&mut self, resize_function: ResizeFunction, len: usize);
 }
@@ -118,10 +127,6 @@ where
         self.proxies.as_slice()
     }
 
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        self.proxies.as_mut_slice()
-    }
-
     /// This will fini all messages in the sequence and re-initialize it from scratch.
     fn resize_unchecked(&mut self, resize_function: ResizeFunction, len: usize) {
         let is_ok =
@@ -140,11 +145,6 @@ where
     fn as_slice(&self) -> &[T] {
         // self.as_slice() would call this trait method itself
         Sequence::as_slice(self)
-    }
-
-    fn as_mut_slice(&mut self) -> &mut [T] {
-        // self.as_mut_slice() would call this trait method itself
-        Sequence::as_mut_slice(self)
     }
 
     /// This will fini all messages in the sequence and re-initialize it from scratch.
@@ -383,9 +383,57 @@ impl<T: SequenceAlloc> DynamicBoundedSequence<'_, T> {
 pub(super) type ResizeFunction =
     unsafe extern "C" fn(arg1: *mut std::os::raw::c_void, size: usize) -> bool;
 
-/// An unbounded sequence.
+/// An unbounded sequence of messages, or of strings with an upper bound.
 ///
-/// This type dereferences to `&[T]` and `&mut [T]`.
+/// The elements are not stored in the sequence as the type `T`. They are C structs
+/// whose type is only known at runtime, and `T` is a view that points to one of them.
+/// This type dereferences to `&[T]` for reading. To modify an element, get a view of it
+/// with [`get_mut()`][1] or [`iter_mut()`][2].
+///
+/// ```no_run
+/// # use rclrs::*;
+/// # fn fill<'msg>(mut points: DynamicSequenceMut<'msg, DynamicMessageViewMut<'msg>>) {
+/// points.reset(2);
+///
+/// let mut point = points.get_mut(0).unwrap();
+/// if let Some(ValueMut::Simple(SimpleValueMut::Double(x))) = point.get_mut("x") {
+///     *x = 1.0;
+/// }
+/// # }
+/// ```
+///
+/// A view borrows the sequence, because [`reset()`][3] and [`clear()`][4] free the
+/// elements:
+///
+/// ```compile_fail,E0499
+/// # use rclrs::*;
+/// # fn f<'msg>(mut points: DynamicSequenceMut<'msg, DynamicMessageViewMut<'msg>>) {
+/// let mut point = points.get_mut(0).unwrap();
+/// points.clear();
+/// point.get_mut("x");
+/// # }
+/// ```
+///
+/// For the same reason there is no access to the views as `&mut T`. It would allow to
+/// swap the views of two sequences, which leaves a dangling view behind when one of the
+/// sequences is cleared:
+///
+/// ```compile_fail,E0596
+/// # use rclrs::*;
+/// # fn f<'msg>(
+/// #     mut a: DynamicSequenceMut<'msg, DynamicMessageViewMut<'msg>>,
+/// #     mut b: DynamicSequenceMut<'msg, DynamicMessageViewMut<'msg>>,
+/// # ) {
+/// std::mem::swap(&mut a[0], &mut b[0]);
+/// a.clear();
+/// b[0].get("x");
+/// # }
+/// ```
+///
+/// [1]: Self::get_mut
+/// [2]: Self::iter_mut
+/// [3]: Self::reset
+/// [4]: Self::clear
 pub struct DynamicSequenceMut<'msg, T: DynamicSequenceElementMut<'msg>> {
     // This is either &mut Sequence<T> or ProxySequence<T>
     sequence: T::InnerSequence,
@@ -406,7 +454,9 @@ where
 ///
 /// This is conceptually the same as a [`BoundedSequence<T>`][1].
 ///
-/// This type dereferences to `&[T]` and `&mut [T]`.
+/// This type dereferences to `&[T]`. For numbers and unbounded strings it also
+/// dereferences to `&mut [T]`. Messages and bounded strings are modified with views from
+/// `get_mut()` and `iter_mut()`, see [`DynamicSequenceMut`] for the reason.
 ///
 /// [1]: rosidl_runtime_rs::BoundedSequence
 #[derive(PartialEq)]
@@ -433,15 +483,6 @@ where
     type Target = [T];
     fn deref(&self) -> &Self::Target {
         self.sequence.as_slice()
-    }
-}
-
-impl<'msg, T> DerefMut for DynamicSequenceMut<'msg, T>
-where
-    T: DynamicSequenceElementMut<'msg>,
-{
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.sequence.as_mut_slice()
     }
 }
 
@@ -486,6 +527,23 @@ where
             resize_function,
         }
     }
+
+    /// Returns a view for modifying the element at `index`, or `None` if `index` is out of
+    /// bounds.
+    ///
+    /// The view has the same type as the elements of the sequence, but it borrows the
+    /// sequence.
+    pub fn get_mut(&mut self, index: usize) -> Option<T::Reborrowed<'_>> {
+        self.sequence.proxies.get_mut(index).map(T::reborrow)
+    }
+
+    /// Iterates over views for modifying the elements.
+    ///
+    /// The views have the same type as the elements of the sequence, but they borrow the
+    /// sequence.
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = T::Reborrowed<'_>> + '_ {
+        self.sequence.proxies.iter_mut().map(T::reborrow)
+    }
 }
 
 impl<'msg, T> DynamicSequenceMut<'msg, T>
@@ -497,13 +555,6 @@ where
     /// [1]: rosidl_runtime_rs::Sequence::as_slice
     pub fn as_slice(&self) -> &[T] {
         self.sequence.as_slice()
-    }
-
-    /// See [`Sequence::as_mut_slice()`][1].
-    ///
-    /// [1]: rosidl_runtime_rs::Sequence::as_mut_slice
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.sequence.as_mut_slice()
     }
 
     /// Resets this sequence to an empty sequence.
@@ -535,9 +586,14 @@ impl<'msg, T: DynamicSequenceElementMut<'msg>> Deref for DynamicBoundedSequenceM
     }
 }
 
-impl<'msg, T: DynamicSequenceElementMut<'msg>> DerefMut for DynamicBoundedSequenceMut<'msg, T> {
+impl<'msg, T> DerefMut for DynamicBoundedSequenceMut<'msg, T>
+where
+    T: SequenceAlloc
+        + DynamicSequenceElementMut<'msg, InnerSequence = &'msg mut Sequence<T>>
+        + 'static,
+{
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.inner.deref_mut()
+        self.as_mut_slice()
     }
 }
 
@@ -555,6 +611,13 @@ where
         let inner = DynamicSequenceMut::new_primitive(bytes, resize_function);
         Self { inner, upper_bound }
     }
+
+    /// See [`Sequence::as_mut_slice()`][1].
+    ///
+    /// [1]: rosidl_runtime_rs::Sequence::as_mut_slice
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        self.inner.sequence.as_mut_slice()
+    }
 }
 
 impl<'msg, T> DynamicBoundedSequenceMut<'msg, T>
@@ -570,6 +633,23 @@ where
         let inner = DynamicSequenceMut::new_proxy(bytes, metadata, resize_function);
         Self { inner, upper_bound }
     }
+
+    /// Returns a view for modifying the element at `index`, or `None` if `index` is out of
+    /// bounds.
+    ///
+    /// The view has the same type as the elements of the sequence, but it borrows the
+    /// sequence.
+    pub fn get_mut(&mut self, index: usize) -> Option<T::Reborrowed<'_>> {
+        self.inner.get_mut(index)
+    }
+
+    /// Iterates over views for modifying the elements.
+    ///
+    /// The views have the same type as the elements of the sequence, but they borrow the
+    /// sequence.
+    pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = T::Reborrowed<'_>> + '_ {
+        self.inner.iter_mut()
+    }
 }
 
 impl<'msg, T: DynamicSequenceElementMut<'msg>> DynamicBoundedSequenceMut<'msg, T> {
@@ -578,13 +658,6 @@ impl<'msg, T: DynamicSequenceElementMut<'msg>> DynamicBoundedSequenceMut<'msg, T
     /// [1]: rosidl_runtime_rs::Sequence::as_slice
     pub fn as_slice(&self) -> &[T] {
         self.inner.as_slice()
-    }
-
-    /// See [`Sequence::as_mut_slice()`][1].
-    ///
-    /// [1]: rosidl_runtime_rs::Sequence::as_mut_slice
-    pub fn as_mut_slice(&mut self) -> &mut [T] {
-        self.inner.as_mut_slice()
     }
 
     /// Returns the maximum length of this sequence.

@@ -113,6 +113,10 @@ impl<'msg> DynamicSequenceElementMut<'msg> for DynamicMessageViewMut<'msg> {
 
 unsafe impl<'msg> ProxyMut<'msg> for DynamicMessageViewMut<'msg> {
     type Metadata = &'msg MessageStructure;
+    type Reborrowed<'a>
+        = DynamicMessageViewMut<'a>
+    where
+        Self: 'a;
 
     fn size_in_memory(structure: Self::Metadata) -> usize {
         structure.size
@@ -122,6 +126,13 @@ unsafe impl<'msg> ProxyMut<'msg> for DynamicMessageViewMut<'msg> {
         DynamicMessageViewMut {
             structure,
             storage: bytes,
+        }
+    }
+
+    fn reborrow(&mut self) -> DynamicMessageViewMut<'_> {
+        DynamicMessageViewMut {
+            structure: self.structure,
+            storage: &mut *self.storage,
         }
     }
 }

@@ -646,7 +646,7 @@ mod tests {
                 panic!("Expected MessageSequence");
             };
             seq.reset(2);
-            let elem = &mut seq.as_mut_slice()[0];
+            let mut elem = seq.get_mut(0).unwrap();
             let field = elem.get_mut("int32_value").unwrap();
             let ValueMut::Simple(SimpleValueMut::Int32(v)) = field else {
                 panic!("Expected Int32");
@@ -689,6 +689,46 @@ mod tests {
     }
 
     #[test]
+    fn views_of_sequence_elements_modify_the_message() {
+        let mut message = make_message("test_msgs", "UnboundedSequences");
+
+        {
+            let value = message.get_mut("basic_types_values").unwrap();
+            let ValueMut::Sequence(SequenceValueMut::MessageSequence(mut seq)) = value else {
+                panic!("Expected MessageSequence");
+            };
+            seq.reset(3);
+            assert_eq!(seq.iter_mut().len(), 3);
+            assert!(seq.get_mut(3).is_none());
+
+            for (index, mut elem) in seq.iter_mut().enumerate() {
+                let Some(ValueMut::Simple(SimpleValueMut::Int32(v))) = elem.get_mut("int32_value")
+                else {
+                    panic!("Expected Int32");
+                };
+                *v = index as i32 + 10;
+            }
+
+            // Views exist only as temporary values, swapping two of them changes nothing.
+            let mut views: Vec<_> = seq.iter_mut().collect();
+            views.swap(0, 2);
+        }
+
+        let value = message.get("basic_types_values").unwrap();
+        let Value::Sequence(SequenceValue::MessageSequence(seq)) = value else {
+            panic!("Expected MessageSequence");
+        };
+        let values: Vec<_> = seq
+            .iter()
+            .map(|elem| match elem.get("int32_value") {
+                Some(Value::Simple(SimpleValue::Int32(v))) => *v,
+                _ => panic!("Expected Int32"),
+            })
+            .collect();
+        assert_eq!(values, [10, 11, 12]);
+    }
+
+    #[test]
     fn bounded_sequence_of_primitives_resize_and_edit() {
         // DynamicBoundedSequenceMut wraps the resize function for all types,
         // including primitives, so try_reset() is available here.
@@ -718,7 +758,7 @@ mod tests {
                 Err(err) => panic!("Failed to resize bounded sequence: {err}"),
             }
             seq.as_mut_slice()[0] = 100;
-            seq.as_mut_slice()[1] = 200;
+            *seq.get_mut(1).unwrap() = 200;
         }
 
         // Read back
@@ -778,7 +818,8 @@ mod tests {
             };
             assert_eq!(seq.upper_bound(), 3);
             seq.try_reset(2).unwrap();
-            let field = seq.as_mut_slice()[1].get_mut("uint8_value").unwrap();
+            let mut elem = seq.get_mut(1).unwrap();
+            let field = elem.get_mut("uint8_value").unwrap();
             let ValueMut::Simple(SimpleValueMut::Uint8(v)) = field else {
                 panic!("Expected Uint8");
             };
