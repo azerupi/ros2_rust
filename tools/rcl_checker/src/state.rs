@@ -6,7 +6,7 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicI32, AtomicU64, Ordering},
         Arc, LazyLock, Mutex, MutexGuard, Once,
     },
     time::Duration,
@@ -93,8 +93,8 @@ static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 /// The number of hooked calls so far, which also identifies each call.
 static TOKEN: AtomicU64 = AtomicU64::new(0);
 
-/// Set once the process started to exit.
-static EXITING: AtomicBool = AtomicBool::new(false);
+/// The thread that ends the process, or 0 while the process does not exit.
+static EXITING: AtomicI32 = AtomicI32::new(0);
 
 thread_local! {
     /// How many hooked functions this thread is currently inside of.
@@ -143,10 +143,13 @@ pub struct Call {
 
 impl Call {
     pub fn new(function: &'static str) -> Self {
-        let is_main = thread() == std::process::id() as i32;
+        // The thread that exits may call rcl. It also runs the exit handlers of ROS itself, such as
+        // the one that unloads the logging library since Lyrical.
+        let exiting = EXITING.load(Ordering::Relaxed);
+        let is_background = exiting != 0 && exiting != thread();
         // Creating a clock only fills in a struct, it uses nothing that exit tears down.
         let is_harmless = function == "rcl_clock_init";
-        if EXITING.load(Ordering::Relaxed) && !is_main && !is_harmless && DEPTH.get() == 0 {
+        if is_background && !is_harmless && DEPTH.get() == 0 {
             violation(
                 &format!("{function} called on a background thread while the process exits"),
                 &[("call", &Backtrace::force_capture())],
@@ -506,7 +509,7 @@ pub fn added_to_wait_set(wait_set: usize, kind: Kind, entity: usize) {
 pub fn watch_exit() {
     static ONCE: Once = Once::new();
     extern "C" fn on_exit() {
-        EXITING.store(true, Ordering::Relaxed);
+        EXITING.store(thread(), Ordering::Relaxed);
 
         // Calls that are already running are as dangerous as the ones that start from now on.
         let me = thread();
