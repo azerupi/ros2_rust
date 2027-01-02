@@ -30,7 +30,7 @@ Every process prints a summary when it exits. A process that crashes prints no s
 
 ## Rules
 
-- **Lifetimes.** An object is not finalized while another one still points to it, and it is not used after it was finalized. Only a node may be finalized before its publishers and other entities while the process exits, because `rclrs` does that to stop the threads of Fast DDS.
+- **Lifetimes.** An object is not finalized while another one still points to it, and it is not used after it was finalized. Only a node may be finalized before its publishers and other entities while the process exits, because `rclrs` does that to stop the threads of the middleware.
 - **Wait sets.** A wait set is cleared between two waits, and only contains objects that still exist.
 - **Threads.** Calls that `rcl` documents as not thread-safe do not overlap on the same object. The same goes for every `rcutils_hash_map_t`, which covers the logger levels and the `/rosout` publishers.
 - **First use.** Loading the rmw library and initializing logging do not happen on two threads at once.

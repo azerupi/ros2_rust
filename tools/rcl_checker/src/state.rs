@@ -233,7 +233,7 @@ impl Call {
         for other in dependents {
             // rclrs finalizes its nodes on purpose at exit, to stop the threads of the rmw. That
             // is fine as long as nothing uses the nodes afterwards, which is still checked.
-            if kind == Kind::Node && stack.to_string().contains("__run_exit_handlers") {
+            if kind == Kind::Node && is_exit_cleanup(&stack) {
                 break;
             }
             violation(
@@ -502,6 +502,18 @@ pub fn added_to_wait_set(wait_set: usize, kind: Kind, entity: usize) {
         let entities = state.wait_sets.entry(wait_set).or_default();
         entities.insert(entity, (kind, entity_key, id));
     }
+}
+
+/// Whether a call comes from the exit hook of `rclrs`. That hook runs on the thread that exits, but
+/// stops the threads of the rmw from a thread of its own.
+fn is_exit_cleanup(stack: &Backtrace) -> bool {
+    let stack = stack.to_string();
+    [
+        "__run_exit_handlers",
+        "process_exit::stop_middleware_threads",
+    ]
+    .iter()
+    .any(|function| stack.contains(function))
 }
 
 /// Registers the exit handler. This must run after the rmw registered its own, because exit
