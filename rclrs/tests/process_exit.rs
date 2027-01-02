@@ -413,6 +413,91 @@ fn exit_while_updating_clock_override_in_background_thread() {
     std::thread::sleep(Duration::from_millis(50));
 }
 
+/// A node that is still alive when `main` returns must not crash the process,
+/// even if no thread uses it anymore.
+///
+/// Fast DDS 3 has a discovery thread that reads a static list of network
+/// interfaces whenever another process joins. Several children run at the same
+/// time, so that there is always one that joins while another one exits.
+#[test]
+fn exit_with_live_node_while_other_processes_join() {
+    const TEST_NAME: &str = "exit_with_live_node_while_other_processes_join";
+
+    if !is_child() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| run_child_scenario(TEST_NAME, 20, 0, true));
+            }
+        });
+        return;
+    }
+
+    let executor = Context::default().create_basic_executor();
+    let node = executor
+        .create_node(&format!("exit_live_node_{}", std::process::id()))
+        .unwrap();
+    std::mem::forget((executor, node));
+
+    // Spread the exits, so that they do not all happen before the next start.
+    std::thread::sleep(Duration::from_millis(
+        50 + u64::from(std::process::id() % 50),
+    ));
+}
+
+/// A context that is still alive when `main` returns must not crash the process,
+/// even if it never had a node.
+///
+/// DDS middlewares start with the first node, but Zenoh already opens its
+/// session for the context. From then on its threads handle the messages that
+/// tell which nodes and publishers other processes have.
+#[test]
+fn exit_with_context_without_node_while_other_processes_join() {
+    const TEST_NAME: &str = "exit_with_context_without_node_while_other_processes_join";
+
+    if !is_child() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| run_child_scenario(TEST_NAME, 20, 0, true));
+            }
+        });
+        return;
+    }
+
+    std::mem::forget(Context::default());
+
+    // A node in a second context gives the other processes something to handle.
+    // It is dropped normally, so only the first context is left at exit.
+    let executor = Context::default().create_basic_executor();
+    let node = executor
+        .create_node(&format!("exit_context_{}", std::process::id()))
+        .unwrap();
+    drop((node, executor));
+}
+
+/// Nodes that are created and dropped in a background thread while `main`
+/// returns are finalized exactly once, either by that thread or at exit.
+#[test]
+fn exit_while_creating_and_dropping_nodes_in_background_thread() {
+    if !is_child() {
+        run_child_scenario(
+            "exit_while_creating_and_dropping_nodes_in_background_thread",
+            15,
+            0,
+            true,
+        );
+        return;
+    }
+
+    let executor = Context::default().create_basic_executor();
+    let _keeps_the_participant = executor.create_node("exit_race_node_keep").unwrap();
+    let commands = Arc::clone(executor.commands());
+    std::thread::spawn(move || loop {
+        commands.create_node("exit_race_node_churn").unwrap();
+    });
+
+    std::thread::sleep(Duration::from_millis(50));
+}
+
 /// A node can fail to be created after the middleware has started, for example
 /// when `/rosout` is remapped to a name that is too long. The exit hook must be
 /// in place then as well.

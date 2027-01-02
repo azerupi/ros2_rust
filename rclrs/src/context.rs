@@ -1,5 +1,6 @@
 use std::{
     ffi::CString,
+    ops::Deref,
     os::raw::c_char,
     string::String,
     sync::{Arc, Mutex, Once},
@@ -30,18 +31,26 @@ impl Drop for rcl_context_t {
         let Some(_gate) = process_exit::try_enter() else {
             return;
         };
-        unsafe {
-            // The context may be invalid when rcl_init failed, e.g. because of invalid command
-            // line arguments.
+        shut_down_and_finalize(self);
+    }
+}
 
-            // SAFETY: No preconditions for rcl_context_is_valid.
-            if rcl_context_is_valid(self) {
-                let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
-                // SAFETY: The entity lifecycle mutex is locked to protect against the risk of
-                // global variables in the rmw implementation being unsafely modified during cleanup.
-                rcl_shutdown(self);
-                rcl_context_fini(self);
-            }
+/// Shuts down and finalizes a context. Does nothing if it is not valid, so it
+/// can be called again for the same context.
+///
+/// Caller must hold a [`MiddlewareGuard`][process_exit::MiddlewareGuard].
+fn shut_down_and_finalize(rcl_context: &mut rcl_context_t) {
+    unsafe {
+        // The context may be invalid when rcl_init failed, e.g. because of invalid command
+        // line arguments.
+
+        // SAFETY: No preconditions for rcl_context_is_valid.
+        if rcl_context_is_valid(rcl_context) {
+            let _lifecycle_lock = ENTITY_LIFECYCLE_MUTEX.lock().unwrap();
+            // SAFETY: The entity lifecycle mutex is locked to protect against the risk of
+            // global variables in the rmw implementation being unsafely modified during cleanup.
+            rcl_shutdown(rcl_context);
+            rcl_context_fini(rcl_context);
         }
     }
 }
@@ -86,11 +95,48 @@ impl std::fmt::Debug for Context {
 /// doing it to be consistent with the lifecycle management of other rcl
 /// bindings in this library.
 pub(crate) struct ContextHandle {
-    pub(crate) rcl_context: Mutex<rcl_context_t>,
+    pub(crate) rcl_context: LiveContext,
     /// This ensures that logging does not get cleaned up until after this ContextHandle
     /// has dropped.
     #[allow(unused)]
     logging: LoggingLifecycle,
+}
+
+/// An initialized context that is shut down and finalized when this is dropped.
+///
+/// It is shared with the list of live contexts in `process_exit`, which shuts
+/// down the contexts that are left at process exit.
+pub(crate) struct LiveContext(Arc<Mutex<rcl_context_t>>);
+
+impl LiveContext {
+    /// Caller must hold a [`MiddlewareGuard`][process_exit::MiddlewareGuard].
+    fn new(rcl_context: rcl_context_t) -> Self {
+        let rcl_context = Arc::new(Mutex::new(rcl_context));
+        process_exit::register_live_context(Arc::clone(&rcl_context));
+        Self(rcl_context)
+    }
+}
+
+impl Deref for LiveContext {
+    type Target = Mutex<rcl_context_t>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl Drop for LiveContext {
+    fn drop(&mut self) {
+        // Once the process exits, the context stays in the list of live contexts
+        // and the exit hook takes care of it.
+        let Some(_gate) = process_exit::try_enter() else {
+            return;
+        };
+
+        process_exit::unregister_live_context(&self.0);
+        let mut rcl_context = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        shut_down_and_finalize(&mut rcl_context);
+    }
 }
 
 impl Default for Context {
@@ -191,7 +237,7 @@ impl Context {
 
         Ok(Self {
             handle: Arc::new(ContextHandle {
-                rcl_context: Mutex::new(rcl_context),
+                rcl_context: LiveContext::new(rcl_context),
                 logging,
             }),
         })

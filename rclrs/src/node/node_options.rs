@@ -8,7 +8,7 @@ use futures::channel::mpsc::unbounded;
 
 use crate::{
     node::node_graph_task::{node_graph_task, NodeGraphAction},
-    process_exit,
+    process_exit::{self, LiveNode},
     rcl_bindings::*,
     ClockType, ExecutorCommands, GuardCondition, Logger, Node, NodeHandle, NodeState,
     ParameterInterface, QoSProfile, RclReturnCode, RclrsError, TimeSource, ToResult,
@@ -321,11 +321,11 @@ impl<'a> NodeOptions<'a> {
 
         let handle = Arc::new(NodeHandle {
             // SAFETY: Getting a zero-initialized value is always safe.
-            rcl_node: Mutex::new(unsafe { rcl_get_zero_initialized_node() }),
+            rcl_node: Arc::new(Mutex::new(unsafe { rcl_get_zero_initialized_node() })),
             context_handle: Arc::clone(&commands.context().handle),
             initialized: AtomicBool::new(false),
             #[cfg(not(ros_distro = "humble"))]
-            rosout_initialized: AtomicBool::new(false),
+            rosout_initialized: Arc::new(AtomicBool::new(false)),
         });
 
         // `NodeHandle::drop` locks the context to finalize the rcl node, so this
@@ -372,6 +372,7 @@ impl<'a> NodeOptions<'a> {
         handle
             .initialized
             .store(true, std::sync::atomic::Ordering::Release);
+        process_exit::register_live_node(LiveNode::new(&handle));
 
         // Initialize the rosout publisher if rosout logging is enabled.
         // This is required for log messages to be published to the /rosout topic.
