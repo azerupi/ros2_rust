@@ -412,3 +412,46 @@ fn exit_while_updating_clock_override_in_background_thread() {
 
     std::thread::sleep(Duration::from_millis(50));
 }
+
+/// A node can fail to be created after the middleware has started, for example
+/// when `/rosout` is remapped to a name that is too long. The exit hook must be
+/// in place then as well.
+///
+/// The main thread has its own exit hook, so only an exit from another thread
+/// shows whether the `atexit` handler was registered in time.
+#[test]
+fn exit_from_background_thread_while_node_creation_fails() {
+    if !is_child() {
+        run_child_scenario(
+            "exit_from_background_thread_while_node_creation_fails",
+            15,
+            0,
+            true,
+        );
+        return;
+    }
+
+    let arguments = [
+        "--ros-args".to_owned(),
+        "-r".to_owned(),
+        format!("/rosout:=/{}", "a".repeat(300)),
+    ];
+    let executor = Context::default().create_basic_executor();
+
+    // Fails before it reaches the middleware, so this one is too early to
+    // register the handler for the nodes below.
+    assert!(executor.create_node("invalid name").is_err());
+
+    // Starts the middleware, and then fails.
+    let create_failing_node =
+        || executor.create_node("exit_race_failing_node".arguments(&arguments));
+    assert!(create_failing_node().is_err());
+
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_millis(100));
+        std::process::exit(0);
+    });
+    loop {
+        let _ = create_failing_node();
+    }
+}

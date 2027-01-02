@@ -366,6 +366,10 @@ impl Drop for ExitWakeup {
 /// the middleware's lazily-registered `__cxa_atexit` destructors on the LIFO
 /// stack. On Windows, EXE `atexit` already runs strictly before `ExitProcess`
 /// and all DLL static destructors.
+///
+/// This cannot cover an exit from a non-main thread while the first node is
+/// still being created. The middleware registers its destructors during that
+/// call, so they are above every handler that exists at that point.
 pub(crate) fn register_atexit_fallback(once: &'static Once) {
     once.call_once(|| {
         keep_exit_hook_linked();
